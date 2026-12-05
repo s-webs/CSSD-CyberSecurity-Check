@@ -207,7 +207,8 @@ avscan status | logs
 - зависимости и кеши: `vendor`, `node_modules`, `.git`, `.cache`, `.direnv`, `storage`, `bootstrap/cache`, `dist`, `build`, `public/build`, `coverage`;
 - папки IDE и ИИ-ассистентов: `.idea`, `.vscode`, `.claude`, `.cursor`, `.skills`;
 - минифицированные файлы `*.min.js`, `*.min.mjs`, `*.min.css`, `*.map`;
-- собранные бандлы: любые `.js` / `.mjs` / `.css` больше 1 МБ и файлы из `public/mix-manifest.json` (Laravel Mix).
+- собранные бандлы: любые `.js` / `.mjs` / `.css` больше 1 МБ и файлы из `public/mix-manifest.json` (Laravel Mix);
+- заглушки `index.html` меньше 200 байт без скриптов и ссылок (защита от просмотра списка файлов в папках загрузок).
 
 Свои исключения — файл **`.seccheckignore`** в корне проекта:
 

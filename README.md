@@ -240,7 +240,8 @@ So that findings are about *your* code rather than dependencies and build output
 - dependencies and caches: `vendor`, `node_modules`, `.git`, `.cache`, `.direnv`, `storage`, `bootstrap/cache`, `dist`, `build`, `public/build`, `coverage`;
 - IDE and AI-assistant folders: `.idea`, `.vscode`, `.claude`, `.cursor`, `.skills`;
 - minified files `*.min.js`, `*.min.mjs`, `*.min.css`, `*.map`;
-- build bundles: any `.js` / `.mjs` / `.css` over 1 MB, and files listed in `public/mix-manifest.json` (Laravel Mix).
+- build bundles: any `.js` / `.mjs` / `.css` over 1 MB, and files listed in `public/mix-manifest.json` (Laravel Mix);
+- placeholder `index.html` files under 200 bytes without scripts or links (stubs against directory listing in upload folders).
 
 Add your own exclusions in a **`.seccheckignore`** file in the project root:
 

@@ -170,12 +170,36 @@ def from_image_ref(st, ref, source):
         st.add(comp, ver, source, cat)
 
 
+GENERIC = {"source_code", "source", "src", "code", "app", "www", "httpdocs", "public_html", "project", "repo"}
+
+
+def infra_roots(target):
+    """Folders that may hold the project's Docker files: the target and, for project/source_code layouts, the parent."""
+    roots = [target]
+    parent = os.path.dirname(target)
+    if os.path.basename(target) in GENERIC and parent != target:
+        if any(os.path.exists(os.path.join(parent, n)) for n in
+               ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml", "Dockerfile", "docker")):
+            roots.append(parent)
+    return roots
+
+
+def infra_files(target, patterns):
+    out = []
+    for root in infra_roots(target):
+        for f in files(root, patterns):
+            if root != target and os.path.commonpath([f, target]) == target:
+                continue   # the parent walk must not re-read the code folder
+            out.append(f)
+    return out
+
+
 def detect_files(st, target):
     rel = lambda p: os.path.relpath(p, target)
-    for df in files(target, [r"Dockerfile(\..*)?", r".*\.Dockerfile"]):
+    for df in infra_files(target, [r"Dockerfile(\..*)?", r".*\.Dockerfile"]):
         for m in re.finditer(r"(?im)^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", read(df)):
             from_image_ref(st, m.group(1), rel(df))
-    for cf in files(target, [r"(docker-)?compose(\.[\w-]+)?\.ya?ml"]):
+    for cf in infra_files(target, [r"(docker-)?compose(\.[\w-]+)?\.ya?ml"]):
         for m in re.finditer(r"(?m)^\s+image:\s*['\"]?([^'\"\s#]+)", read(cf)):
             if "${" not in m.group(1):
                 from_image_ref(st, m.group(1), rel(cf))
@@ -284,7 +308,7 @@ def detect_services(st, target):
     cmds = {"MariaDB": "mariadb --version || mysqld --version", "MySQL": "mysqld --version", "PostgreSQL": "postgres --version",
             "Redis": "redis-server --version", "Valkey": "valkey-server --version", "Nginx": "nginx -v 2>&1",
             "Memcached": "memcached -V"}
-    for cf in files(target, [r"(docker-)?compose(\.[\w-]+)?\.ya?ml"]):
+    for cf in infra_files(target, [r"(docker-)?compose(\.[\w-]+)?\.ya?ml"]):
         for m in re.finditer(r"(?m)^\s+image:\s*['\"]?([^'\"\s#]+)", read(cf)):
             ref = m.group(1)
             base = ref.split("@")[0].rsplit(":", 1)[0]

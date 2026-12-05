@@ -1,7 +1,7 @@
 """File-system helpers for avscan/seccheck (portable: Linux, macOS, WSL).
 
   python3 -I lib.py chunk   TARGET THREADS WORKDIR QUICK(0|1)  -> writes WORKDIR/chunk.N, prints file count
-  python3 -I lib.py bundles TARGET                             -> prints build outputs to exclude (relative paths)
+  python3 -I lib.py bundles TARGET                             -> prints build outputs and placeholder index.html stubs to exclude
 """
 import heapq
 import json
@@ -54,6 +54,17 @@ def bundles(target):
     for root, dirs, names in os.walk(target):
         dirs[:] = [d for d in dirs if d not in skip]
         for name in names:
+            if name in ("index.html", "index.htm"):
+                path = os.path.join(root, name)
+                try:
+                    if os.path.getsize(path) < 200:
+                        with open(path, errors="replace") as fh:
+                            body = fh.read().lower()
+                        if "<script" not in body and "<a " not in body:
+                            print(os.path.relpath(path, target))   # stub against directory listing
+                except OSError:
+                    pass
+                continue
             if name.endswith((".js", ".mjs", ".css")):
                 path = os.path.join(root, name)
                 try:

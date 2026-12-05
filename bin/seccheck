@@ -216,8 +216,8 @@ for r in d.get("Results") or []:
     for m in r.get("Misconfigurations") or []:
         if m.get("Status")=="FAIL": c[m.get("Severity","UNKNOWN")]+=1; mc+=1
 order=["CRITICAL","HIGH","MEDIUM","LOW","UNKNOWN"]
-sev=", ".join("%s: %d" % (k,c[k]) for k in order if c[k]) or "-"
-print(sum(c.values()), "(%s; vulnerable packages %d, misconfigurations %d)" % (sev, len(pk), mc))' < "$1"
+sev=", ".join("%s: %d" % (k,c[k]) for k in order if c[k])
+print(sum(c.values()), "(%s; vulnerable packages %d, misconfigurations %d)" % (sev, len(pk), mc) if sev else "(no vulnerable packages, no misconfigurations)")' < "$1"
 }
 
 trivy_table() {  # human-readable list of the findings
