@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# seccheck — security check of a project with the CSSD-CyberSecurity-Check stack:
+# ClamAV + Semgrep + SonarQube, results are collected in DefectDojo.
+#
+#   seccheck [options] [folder]  check a folder (default: current dir) with all scanners
+#     --only av,semgrep,sonar    run only the selected scanners
+#     --quick                    ClamAV skips node_modules, vendor, .git, .cache, .direnv
+#     --no-dojo                  do not upload results to DefectDojo
+#   seccheck up | down           start / stop the whole stack (ClamAV, SonarQube, DefectDojo)
+#   seccheck status              stack state and latest reports
+#   seccheck open [sonar]        open DefectDojo (or SonarQube) in the browser
+#   seccheck creds               DefectDojo and SonarQube logins/passwords
+#
+# The project is mounted into the containers READ-ONLY; nothing in it is changed.
+# Reports: ~/.local/share/seccheck/reports/<project>/<date-time>/
+# Extra exclusions: a .seccheckignore file in the project root (one path/glob per line)
+# or SECCHECK_EXCLUDE="dir1,dir2/**,*.min.js". Files listed in public/mix-manifest.json
+# (Laravel Mix build) and .js/.mjs/.css files over 1 MB (bundles) are excluded automatically.
+# Project name: the folder name (parent folder for source_code/src/app/…) or SECCHECK_NAME=.
+# Threads for ClamAV and Semgrep: SECCHECK_THREADS=10 (default).
+# Custom Semgrep rules: SECCHECK_SEMGREP_CONFIGS="p/default p/php".
+# What to send from Sonar to DefectDojo: SECCHECK_SONAR_TYPES=BUG,VULNERABILITY,CODE_SMELL (default: all).
+# Exit code: 0 no findings, 1 findings / Quality Gate failed, 2 error.
+
+set -uo pipefail
+
+SELF="$(python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0")"
+STACK_DIR="${SECCHECK_STACK_DIR:-$(dirname "$(dirname "$SELF")")}"
+. "$STACK_DIR/bin/lib.sh"
+AVSCAN="$STACK_DIR/bin/avscan"
+NET="web-cybersecurity"
+SONAR_URL="http://127.0.0.1:9000"
+SONAR_INNER_URL="http://web-cybersecurity-sonarqube:9000"
+SCANNER_IMAGE="sonarsource/sonar-scanner-cli:latest"   # amd64 only: emulated on Apple Silicon
+SEMGREP_IMAGE="semgrep/semgrep:latest"
+SCANNER_CACHE="web-cybersecurity-scanner-cache"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/seccheck"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/seccheck"
+TOKEN_FILE="$CONF_DIR/sonar.token"
+ADMIN_FILE="$CONF_DIR/sonar-admin.pass"
+DD_URL="http://127.0.0.1:8081"
+DD_TOKEN_FILE="$CONF_DIR/defectdojo.token"
+DD_PRODUCT_TYPE="Projects"
+DD_ENGAGEMENT="seccheck"
+SONAR_TYPES="${SECCHECK_SONAR_TYPES:-BUG,VULNERABILITY,CODE_SMELL}"
+THREADS="${SECCHECK_THREADS:-10}"; export AVSCAN_THREADS="$THREADS"
+SEMGREP_CONFIGS="${SECCHECK_SEMGREP_CONFIGS:-p/default p/secrets p/owasp-top-ten}"
+
+# folders that are never analysed (dependencies, builds, caches, IDE/AI-assistant folders)
+EXCL_DIRS=(vendor node_modules .git .direnv .cache .scannerwork storage bootstrap/cache dist build public/build coverage
+           .skills .claude .cursor .idea .vscode)
+EXCL_FILES=('*.min.js' '*.min.mjs' '*.min.css' '*.map')
+
+die()  { echo "seccheck: $*" >&2; exit 2; }
+info() { echo ">> $*"; }
+compose() { docker compose --project-directory "$STACK_DIR" -f "$STACK_DIR/compose.yaml" "$@"; }
+json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); $1"; }
+
+command -v docker >/dev/null || die "docker not found"
+docker info >/dev/null 2>&1 || die "Docker is not running"
+[ -f "$STACK_DIR/compose.yaml" ] || die "no $STACK_DIR/compose.yaml"
+mkdir -p "$CONF_DIR" "$DATA_DIR/reports"
+chmod 700 "$CONF_DIR"
+
+# ---------- SonarQube ----------
+sonar_status() { curl -fsS "$SONAR_URL/api/system/status" 2>/dev/null | json 'print(d.get("status",""))' 2>/dev/null; }
+
+sonar_up() {
+  ensure_env
+  [ "$(sonar_status)" = UP ] && { sonar_init; return 0; }
+  info "starting SonarQube (1–3 minutes the first time)…"
+  compose up -d db sonarqube >/dev/null 2>&1 || { compose up -d db sonarqube; die "cannot start SonarQube"; }
+  for _ in $(seq 1 120); do
+    [ "$(sonar_status)" = UP ] && { info "SonarQube is ready: $SONAR_URL"; sonar_init; return 0; }
+    [ "$(docker inspect -f '{{.State.Running}}' web-cybersecurity-sonarqube 2>/dev/null)" = true ] \
+      || { docker logs --tail 30 web-cybersecurity-sonarqube 2>&1; die "SonarQube exited, see the log above"; }
+    sleep 3
+  done
+  die "SonarQube did not start within 6 minutes (docker logs web-cybersecurity-sonarqube)"
+}
+
+# first-time setup: replace the default admin/admin password and create an API token
+sonar_init() {
+  if [ -s "$TOKEN_FILE" ] && curl -fsS -u "$(cat "$TOKEN_FILE"):" "$SONAR_URL/api/authentication/validate" | grep -q '"valid":true'; then
+    return 0
+  fi
+  local pass tok
+  if [ -s "$ADMIN_FILE" ]; then
+    pass="$(cat "$ADMIN_FILE")"
+  else
+    pass="Sq-$(openssl rand -hex 12)-A1!"
+    if curl -fsS -u admin:admin -X POST "$SONAR_URL/api/users/change_password" \
+         --data-urlencode login=admin --data-urlencode previousPassword=admin \
+         --data-urlencode "password=$pass" >/dev/null 2>&1; then
+      (umask 077; printf %s "$pass" > "$ADMIN_FILE")
+      info "SonarQube admin password changed and saved to $ADMIN_FILE (seccheck creds)"
+    else
+      die "cannot log in to SonarQube as admin/admin. If you changed the password, put it into $ADMIN_FILE"
+    fi
+  fi
+  tok="$(curl -fsS -u "admin:$pass" -X POST "$SONAR_URL/api/user_tokens/generate" \
+          --data-urlencode "name=seccheck-$(date +%s)" | json 'print(d["token"])')" \
+    || die "cannot create a SonarQube token"
+  (umask 077; printf %s "$tok" > "$TOKEN_FILE")
+  info "SonarQube token saved to $TOKEN_FILE"
+}
+
+# ---------- DefectDojo ----------
+dd_ok() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$DD_URL/login" 2>/dev/null)" = 200 ]; }
+
+dd_up() {
+  ensure_env
+  dd_ok && { dd_init; return 0; }
+  info "starting DefectDojo (a few minutes the first time)…"
+  compose up -d dd-nginx dd-celerybeat dd-celeryworker >/dev/null 2>&1 \
+    || { compose up -d dd-nginx dd-celerybeat dd-celeryworker; die "cannot start DefectDojo"; }
+  for _ in $(seq 1 100); do dd_ok && { info "DefectDojo is ready: $DD_URL"; dd_init; return 0; }; sleep 3; done
+  die "DefectDojo did not start (docker logs web-cybersecurity-dd-uwsgi)"
+}
+
+dd() {  # dd METHOD PATH [curl args…] -> JSON
+  local m="$1" path="$2"; shift 2
+  curl -fsS -X "$m" -H "Authorization: Token $(cat "$DD_TOKEN_FILE")" "$DD_URL/api/v2/$path" "$@"
+}
+
+dd_init() {  # API token for admin
+  if [ -s "$DD_TOKEN_FILE" ] && dd GET "users/?limit=1" >/dev/null 2>&1; then return 0; fi
+  local tok
+  tok="$(curl -fsS -X POST "$DD_URL/api/v2/api-token-auth/" -H 'Content-Type: application/json' \
+         -d "$(python3 -I -c 'import json,sys; print(json.dumps({"username":"admin","password":sys.argv[1]}))' "$(env_get DD_ADMIN_PASSWORD)")" \
+         | json 'print(d["token"])')" || die "cannot get a DefectDojo API token"
+  (umask 077; printf %s "$tok" > "$DD_TOKEN_FILE")
+}
+
+dd_id() {  # dd_id PATH_WITH_QUERY -> id of the first result, or empty
+  dd GET "$1" 2>/dev/null | json 'r=d.get("results",[]); print(r[0]["id"] if r else "")'
+}
+
+dd_product() {  # product = project; created on the first check
+  local pt pid
+  pt="$(dd_id "product_types/?name=$DD_PRODUCT_TYPE")"
+  [ -n "$pt" ] || pt="$(dd POST product_types/ -F "name=$DD_PRODUCT_TYPE" | json 'print(d["id"])')"
+  pid="$(dd_id "products/?name=$KEY")"
+  [ -n "$pid" ] || pid="$(dd POST products/ -F "name=$KEY" -F "prod_type=$pt" \
+                            -F "description=seccheck results for $TARGET" | json 'print(d["id"])')"
+  echo "$pid"
+}
+
+dd_sonar_config() {  # link the product to its project in our SonarQube (for the API import)
+  local pid="$1" tc ac
+  tc="$(dd_id "tool_configurations/?name=local-sonarqube")"
+  if [ -z "$tc" ]; then
+    tc="$(dd POST tool_configurations/ -F name=local-sonarqube -F "tool_type=$(dd_id 'tool_types/?name=SonarQube')" \
+           -F "url=$SONAR_INNER_URL/api" -F authentication_type=API -F "api_key=$(cat "$TOKEN_FILE")" \
+           -F "extras=$SONAR_TYPES" | json 'print(d["id"])')"
+  elif [ "$(dd GET "tool_configurations/$tc/" | json 'print(d.get("extras") or "")')" != "$SONAR_TYPES" ]; then
+    dd PATCH "tool_configurations/$tc/" -F "extras=$SONAR_TYPES" >/dev/null
+  fi
+  ac="$(dd_id "product_api_scan_configurations/?product=$pid&tool_configuration=$tc")"
+  [ -n "$ac" ] || ac="$(dd POST product_api_scan_configurations/ -F "product=$pid" -F "tool_configuration=$tc" \
+                          -F "service_key_1=$KEY" | json 'print(d["id"])')"
+  echo "$ac"
+}
+
+dd_reimport() {  # dd_reimport "Scan Type" "Test title" [curl -F …]
+  local type="$1" title="$2"; shift 2
+  dd POST reimport-scan/ -F "scan_type=$type" -F "test_title=$title" \
+    -F "product_type_name=$DD_PRODUCT_TYPE" -F "product_name=$KEY" -F "engagement_name=$DD_ENGAGEMENT" \
+    -F auto_create_context=true -F close_old_findings=true -F "scan_date=$(date +%F)" \
+    -F minimum_severity=Info -F active=true -F verified=false "$@" 2>&1 \
+  | json '
+s=d.get("statistics",{}); dl=s.get("delta",{})
+t=lambda blk,k: blk.get(k,{}).get("total",{}).get("total",0)
+act=s.get("after",{}).get("total",{}).get("active",0)
+new=t(dl,"created") if dl else act   # first import of a test: no delta, everything is new
+print("active %s (new %s, closed %s, reopened %s)" % (act, new, t(dl,"closed"), t(dl,"reactivated")))' 2>/dev/null \
+  || echo "import failed"
+}
+
+# ---------- management commands ----------
+case "${1:-}" in
+  up)    "$AVSCAN" start; sonar_up; dd_up; exit 0 ;;
+  down)  compose stop; exit 0 ;;
+  open)  if [ "${2:-}" = sonar ]; then sonar_up; u="$SONAR_URL"; else dd_up; u="$DD_URL"; fi
+         open_url "$u"; echo "$u"; exit 0 ;;
+  creds) ensure_env
+         echo "DefectDojo  $DD_URL  login: admin  password: $(env_get DD_ADMIN_PASSWORD)"
+         if [ -s "$ADMIN_FILE" ]; then echo "SonarQube   $SONAR_URL  login: admin  password: $(cat "$ADMIN_FILE")"
+         else echo "SonarQube   not set up yet (seccheck up)"; fi
+         exit 0 ;;
+  status)
+    echo "stack ($STACK_DIR):"; compose ps -a --format '  {{.Name}}: {{.Status}}' 2>/dev/null
+    echo "SonarQube:  $(sonar_status || true) ${SONAR_URL}"
+    echo "DefectDojo: $(dd_ok && echo UP || echo 'not running') ${DD_URL}"
+    echo "latest reports:"; ls -1dt "$DATA_DIR"/reports/*/* 2>/dev/null | head -5 | sed "s|$HOME|~|;s/^/  /"
+    exit 0 ;;
+  -h|--help|help) sed -n '2,24p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+
+# ---------- scan arguments ----------
+ONLY="av,semgrep,sonar"; QUICK=""; DOJO="${SECCHECK_DEFECTDOJO:-1}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --only)   ONLY="${2:-}"; shift 2 ;;
+    --only=*) ONLY="${1#*=}"; shift ;;
+    --quick)  QUICK="--quick"; shift ;;
+    --no-dojo) DOJO=0; shift ;;
+    -*) die "unknown option $1 (seccheck --help)" ;;
+    *) break ;;
+  esac
+done
+[ -d "${1:-.}" ] || die "folder not found: ${1:-.}"
+TARGET="$(abspath "${1:-.}")"
+want() { [[ ",$ONLY," == *",$1,"* ]]; }
+
+NAME="$(basename "$TARGET")"
+# generic code-folder names -> use the parent folder (the project name)
+case "$NAME" in source_code|source|src|code|app|www|httpdocs|public_html|project|repo)
+  NAME="$(basename "$(dirname "$TARGET")")" ;; esac
+NAME="${SECCHECK_NAME:-$NAME}"
+KEY="$(printf %s "$NAME" | tr -c 'A-Za-z0-9._-' '_')"
+OUT="$DATA_DIR/reports/$KEY/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$OUT"
+SUMMARY="$OUT/summary.txt"
+RC=0
+DONE=()   # scanners whose results can be uploaded to DefectDojo
+
+extra=()
+if [ -n "${SECCHECK_EXCLUDE:-}" ]; then IFS=, read -ra extra <<< "$SECCHECK_EXCLUDE"; fi
+# .seccheckignore in the project root: one path/glob per line, # starts a comment
+if [ -f "$TARGET/.seccheckignore" ]; then
+  while IFS= read -r l || [ -n "$l" ]; do l="${l%%#*}"; l="${l// /}"; [ -n "$l" ] && extra+=("$l"); done < "$TARGET/.seccheckignore"
+fi
+# build output: files from Laravel Mix manifest, and any .js/.mjs/.css over 1 MB (bundles, not source code)
+while IFS= read -r l; do [ -n "$l" ] && extra+=("$l"); done < <(python3 -I "$STACK_DIR/bin/lib.py" bundles "$TARGET")
+excl_sonar=""; excl_semgrep=()
+for d in "${EXCL_DIRS[@]}"; do excl_sonar+="$d/**,"; excl_semgrep+=(--exclude "$d"); done
+for f in "${EXCL_FILES[@]}" ${extra[@]+"${extra[@]}"}; do
+  [ -n "$f" ] || continue
+  f="${f#/}"; f="${f%/}"
+  if [ -d "$TARGET/$f" ]; then excl_sonar+="$f/**,"; excl_semgrep+=(--exclude "$f")
+  else excl_sonar+="$f,"; excl_semgrep+=(--exclude "${f%/\*\*}"); fi
+done
+excl_sonar="${excl_sonar%,}"
+
+{ echo "seccheck: $TARGET"; echo "date:     $(date '+%F %T')"; echo; } > "$SUMMARY"
+
+# ---------- 1. ClamAV ----------
+if want av; then
+  echo; info "[1/3] ClamAV"
+  "$AVSCAN" $QUICK "$TARGET" 2>&1 | tee "$OUT/clamav.log"; rc=${PIPESTATUS[0]}
+  case $rc in
+    0) echo "ClamAV:   clean" >> "$SUMMARY"; DONE+=(av) ;;
+    1) echo "ClamAV:   INFECTED FILES FOUND (clamav.log)" >> "$SUMMARY"; RC=1; DONE+=(av) ;;
+    *) echo "ClamAV:   scan error (code $rc), see clamav.log" >> "$SUMMARY"; RC=2 ;;
+  esac
+fi
+
+# ---------- 2. Semgrep ----------
+if want semgrep; then
+  echo; info "[2/3] Semgrep ($SEMGREP_CONFIGS)"
+  cfg=(); for c in $SEMGREP_CONFIGS; do cfg+=(--config "$c"); done
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e SEMGREP_SEND_METRICS=off \
+    -v "$TARGET":/src:ro -v "$OUT":/out -w /src "$SEMGREP_IMAGE" \
+    semgrep scan "${cfg[@]}" "${excl_semgrep[@]}" --metrics=off --jobs "$THREADS" \
+      --text --json-output=/out/semgrep.json --sarif-output=/out/semgrep.sarif \
+    2>&1 | tee "$OUT/semgrep.txt"
+  if [ -s "$OUT/semgrep.json" ]; then
+    line="$(json '
+from collections import Counter
+r=d.get("results",[]); c=Counter(x["extra"].get("severity","?") for x in r)
+print(len(r), ", ".join(f"{k}: {v}" for k,v in c.most_common()) or "-")' < "$OUT/semgrep.json")"
+    n="${line%% *}"
+    echo "Semgrep:  $n findings (${line#* }) → semgrep.txt / semgrep.sarif" >> "$SUMMARY"
+    [ "$n" -gt 0 ] && [ $RC -eq 0 ] && RC=1
+    DONE+=(semgrep)
+  else
+    echo "Semgrep:  error, see semgrep.txt" >> "$SUMMARY"; RC=2
+  fi
+fi
+
+# ---------- 3. SonarQube ----------
+if want sonar; then
+  echo; info "[3/3] SonarQube"
+  sonar_up
+  TOKEN="$(cat "$TOKEN_FILE")"
+  docker volume inspect "$SCANNER_CACHE" >/dev/null 2>&1 || docker volume create "$SCANNER_CACHE" >/dev/null
+  docker run --rm --platform linux/amd64 --network "$NET" \
+    -e SONAR_HOST_URL="$SONAR_INNER_URL" -e SONAR_TOKEN="$TOKEN" \
+    -v "$TARGET":/usr/src:ro -v "$SCANNER_CACHE":/opt/sonar-scanner/.sonar/cache \
+    "$SCANNER_IMAGE" \
+    -Dsonar.projectKey="$KEY" -Dsonar.projectName="$NAME" \
+    -Dsonar.sources=. -Dsonar.exclusions="$excl_sonar" \
+    -Dsonar.working.directory=/tmp/scannerwork -Dsonar.scm.disabled=true \
+    -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=900 \
+    > "$OUT/sonar-scanner.log" 2>&1
+  rc=$?
+  tail -5 "$OUT/sonar-scanner.log"
+  m="$(curl -fsS -u "$TOKEN:" "$SONAR_URL/api/measures/component?component=$KEY&metricKeys=alert_status,bugs,vulnerabilities,security_hotspots,code_smells,duplicated_lines_density,ncloc" 2>/dev/null \
+      | json '
+m={x["metric"]:x.get("value","-") for x in d["component"]["measures"]}
+g={"OK":"passed","ERROR":"FAILED"}.get(m.get("alert_status","?"), m.get("alert_status","?"))
+v=lambda k: m.get(k,"-")
+print("Quality Gate %s; vulnerabilities %s, hotspots %s, bugs %s, code smells %s, duplication %s%%, lines of code %s" % (g, v("vulnerabilities"), v("security_hotspots"), v("bugs"), v("code_smells"), v("duplicated_lines_density"), v("ncloc")))' 2>/dev/null)"
+  if [ -n "$m" ]; then
+    echo "Sonar:    $m" >> "$SUMMARY"
+    echo "          $SONAR_URL/dashboard?id=$KEY" >> "$SUMMARY"
+    [ $rc -ne 0 ] && [ $RC -eq 0 ] && RC=1
+    DONE+=(sonar)
+  else
+    echo "Sonar:    analysis error, see sonar-scanner.log" >> "$SUMMARY"; RC=2
+  fi
+fi
+
+# ---------- 4. DefectDojo ----------
+if [ "$DOJO" = 1 ] && [ ${#DONE[@]} -gt 0 ]; then
+  echo; info "[4/4] DefectDojo: uploading results"
+  if ( dd_up ) >/dev/null 2>&1; then
+    PID="$(dd_product)"
+    for t in "${DONE[@]}"; do
+      case $t in
+        av)      sed "s|^$TARGET/||" "$OUT/clamav.log" > "$OUT/clamav-dd.txt"
+                 r="$(dd_reimport "ClamAV Scan" "ClamAV" -F "file=@$OUT/clamav-dd.txt")" ;;
+        semgrep) r="$(dd_reimport "Semgrep JSON Report" "Semgrep" -F "file=@$OUT/semgrep.json")" ;;
+        sonar)   r="$(dd_reimport "SonarQube API Import" "SonarQube" -F "api_scan_configuration=$(dd_sonar_config "$PID")")" ;;
+      esac
+      printf '  %-8s %s\n' "$t" "$r"
+      echo "DefectDojo/$t: $r" >> "$SUMMARY"
+    done
+    echo "          $DD_URL/product/$PID" >> "$SUMMARY"
+  else
+    echo "DefectDojo: not running, results were not uploaded" >> "$SUMMARY"
+  fi
+fi
+
+echo; echo "================ SUMMARY ================"; cat "$SUMMARY"
+echo; echo "reports: $OUT"
+exit $RC
