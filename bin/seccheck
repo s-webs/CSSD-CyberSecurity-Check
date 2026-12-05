@@ -64,6 +64,9 @@ die()  { echo "seccheck: $*" >&2; exit 2; }
 info() { echo ">> $*"; }
 compose() { docker compose --project-directory "$STACK_DIR" -f "$STACK_DIR/compose.yaml" "$@"; }
 json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); $1"; }
+# name for a one-off scanner container (visible in docker ps / Docker Desktop while it runs);
+# a suffix is added only if another check is running the same scanner right now
+cname() { local n="web-cybersecurity-$1"; docker inspect "$n" >/dev/null 2>&1 && n="$n-$$"; echo "$n"; }
 
 command -v docker >/dev/null || die "docker not found"
 docker info >/dev/null 2>&1 || die "Docker is not running"
@@ -194,7 +197,7 @@ trivy() {  # trivy [docker run args…] -- [trivy args…]
     docker volume create "$TRIVY_CACHE" >/dev/null
     docker run --rm -v "$TRIVY_CACHE":/c alpine chown "$(id -u):$(id -g)" /c >/dev/null
   fi
-  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_DISABLE_TELEMETRY=true \
+  docker run --rm --name "$(cname trivy)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e TRIVY_DISABLE_TELEMETRY=true \
     -v "$TRIVY_CACHE":/cache ${dargs[@]+"${dargs[@]}"} "$TRIVY_IMAGE" "$@" \
     --cache-dir /cache --skip-version-check --disable-telemetry --quiet --format json
 }
@@ -344,7 +347,7 @@ fi
 if want semgrep; then
   echo; info "[2/5] Semgrep ($SEMGREP_CONFIGS)"
   cfg=(); for c in $SEMGREP_CONFIGS; do cfg+=(--config "$c"); done
-  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e SEMGREP_SEND_METRICS=off \
+  docker run --rm --name "$(cname semgrep)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e SEMGREP_SEND_METRICS=off \
     -v "$TARGET":/src:ro -v "$OUT":/out -w /src "$SEMGREP_IMAGE" \
     semgrep scan "${cfg[@]}" "${excl_semgrep[@]}" --metrics=off --jobs "$THREADS" \
       --text --json-output=/out/semgrep.json --sarif-output=/out/semgrep.sarif \
@@ -369,7 +372,7 @@ if want sonar; then
   sonar_up
   TOKEN="$(cat "$TOKEN_FILE")"
   docker volume inspect "$SCANNER_CACHE" >/dev/null 2>&1 || docker volume create "$SCANNER_CACHE" >/dev/null
-  docker run --rm --platform linux/amd64 --network "$NET" \
+  docker run --rm --name "$(cname sonar-scanner)" --platform linux/amd64 --network "$NET" \
     -e SONAR_HOST_URL="$SONAR_INNER_URL" -e SONAR_TOKEN="$TOKEN" \
     -v "$TARGET":/usr/src:ro -v "$SCANNER_CACHE":/opt/sonar-scanner/.sonar/cache \
     "$SCANNER_IMAGE" \
