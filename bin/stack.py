@@ -185,7 +185,8 @@ def detect_files(st, target):
     locked = {p["name"]: p.get("version", "") for p in lock.get("packages", []) + lock.get("packages-dev", [])}
     req = cj.get("require", {}) or {}
     if "php" in req:
-        st.add("PHP", "", "composer.json", "Runtime")
+        m = re.search(r"\d+(\.\d+)?", req["php"])
+        st.add("PHP", m.group(0) if m else "", "composer.json (requirement)", "Runtime")
         st.fields["PHP requirement"] = req["php"]
     ext = sorted(k[4:] for k in req if k.startswith("ext-"))
     if ext:
