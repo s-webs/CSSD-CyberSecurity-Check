@@ -3,9 +3,11 @@
 # ClamAV + Semgrep + SonarQube + Trivy, results are collected in DefectDojo.
 #
 #   seccheck [options] [folder]  check a folder (default: current dir) with all scanners
-#     --only av,semgrep,sonar,trivy  run only the selected scanners
+#     --only stack,av,semgrep,sonar,trivy  run only the selected steps
 #     --quick                    ClamAV skips node_modules, vendor, .git, .cache, .direnv
 #     --no-dojo                  do not upload results to DefectDojo
+#   seccheck stack [folder]      only the technology stack: versions, support dates, updates (also the first
+#                                step of a full check); shown on the project's page in DefectDojo
 #   seccheck image [--all] [--no-dojo] [--project NAME] <image>
 #                                check a Docker image for known vulnerabilities (Trivy); by default only
 #                                the ones with an available fix, --all also lists unfixed ones. Results go
@@ -245,6 +247,7 @@ case "${1:-}" in
     echo "DefectDojo: $(dd_ok && echo UP || echo 'not running') ${DD_URL}"
     echo "latest reports:"; ls -1dt "$DATA_DIR"/reports/*/* 2>/dev/null | head -5 | sed "s|$HOME|~|;s/^/  /"
     exit 0 ;;
+  stack) shift; exec "$SELF" --only stack "$@" ;;
   image)
     shift; DOJO="${SECCHECK_DEFECTDOJO:-1}"; UNFIXED=(--ignore-unfixed); IMG=""; PROJECT=""
     while [ $# -gt 0 ]; do case "$1" in
@@ -291,11 +294,11 @@ want=norm(sys.argv[1]); print(next((p["name"] for p in d["results"] if norm(p["n
     fi
     echo; echo "================ SUMMARY ================"; cat "$OUT/summary.txt"; echo; echo "reports: $OUT"
     [ "${line%% *}" = 0 ] && exit 0 || exit 1 ;;
-  -h|--help|help) sed -n '2,31p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help|help) sed -n '2,33p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 # ---------- scan arguments ----------
-ONLY="av,semgrep,sonar,trivy"; QUICK=""; DOJO="${SECCHECK_DEFECTDOJO:-1}"
+ONLY="stack,av,semgrep,sonar,trivy"; QUICK=""; DOJO="${SECCHECK_DEFECTDOJO:-1}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --only)   ONLY="${2:-}"; shift 2 ;;
@@ -349,9 +352,24 @@ done
 
 { echo "seccheck: $TARGET"; echo "date:     $(date '+%F %T')"; echo; } > "$SUMMARY"
 
+# ---------- 0. technology stack ----------
+if want stack; then
+  echo; info "[1/6] Technology stack"
+  if python3 -I "$STACK_DIR/bin/stack.py" "$TARGET" "$NAME" "$OUT" 2> "$OUT/stack.log"; then
+    line="$(json '
+c=d["components"]; eol=[r["component"] for r in c if r["status"]=="EOL"]; upd=[r["component"] for r in c if r["update_to"]]
+main=", ".join("%s %s" % (r["component"], r["version"]) for r in c if r["version"] and r["category"] in ("Runtime","Framework","Database / cache"))
+print("%s; %d components, EOL: %s, updates: %s" % (main or "-", len(c), ", ".join(eol) or "none", ", ".join(upd) or "none"))' < "$OUT/stack.json")"
+    echo "Stack:    $line → stack.md" >> "$SUMMARY"
+    DONE+=(stack)
+  else
+    cat "$OUT/stack.log"; echo "Stack:    error, see stack.log" >> "$SUMMARY"
+  fi
+fi
+
 # ---------- 1. ClamAV ----------
 if want av; then
-  echo; info "[1/5] ClamAV"
+  echo; info "[2/6] ClamAV"
   "$AVSCAN" $QUICK "$TARGET" 2>&1 | tee "$OUT/clamav.log"; rc=${PIPESTATUS[0]}
   case $rc in
     0) echo "ClamAV:   clean" >> "$SUMMARY"; DONE+=(av) ;;
@@ -362,7 +380,7 @@ fi
 
 # ---------- 2. Semgrep ----------
 if want semgrep; then
-  echo; info "[2/5] Semgrep ($SEMGREP_CONFIGS)"
+  echo; info "[3/6] Semgrep ($SEMGREP_CONFIGS)"
   cfg=(); for c in $SEMGREP_CONFIGS; do cfg+=(--config "$c"); done
   docker run --rm --name "$(cname semgrep)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e SEMGREP_SEND_METRICS=off \
     -v "$TARGET":/src:ro -v "$OUT":/out -w /src "$SEMGREP_IMAGE" \
@@ -385,7 +403,7 @@ fi
 
 # ---------- 3. SonarQube ----------
 if want sonar; then
-  echo; info "[3/5] SonarQube"
+  echo; info "[4/6] SonarQube"
   sonar_up
   TOKEN="$(cat "$TOKEN_FILE")"
   docker volume inspect "$SCANNER_CACHE" >/dev/null 2>&1 || docker volume create "$SCANNER_CACHE" >/dev/null
@@ -418,7 +436,7 @@ fi
 
 # ---------- 4. Trivy: vulnerable dependencies, Dockerfile/compose misconfigurations ----------
 if want trivy; then
-  echo; info "[4/5] Trivy (dependencies and Docker configuration)"
+  echo; info "[5/6] Trivy (dependencies and Docker configuration)"
   ign=(); [ -f "$TARGET/.trivyignore" ] && ign=(--ignorefile /src/.trivyignore)
   trivy -v "$TARGET":/src:ro -v "$OUT":/out -- fs --scanners vuln,misconfig --include-dev-deps \
     --parallel "$THREADS" "${excl_trivy[@]}" ${ign[@]+"${ign[@]}"} --output /out/trivy.json /src \
@@ -436,7 +454,7 @@ fi
 
 # ---------- 5. DefectDojo ----------
 if [ "$DOJO" = 1 ] && [ ${#DONE[@]} -gt 0 ]; then
-  echo; info "[5/5] DefectDojo: uploading results"
+  echo; info "[6/6] DefectDojo: uploading results"
   if ( dd_up ) >/dev/null 2>&1; then
     PID="$(dd_product)"
     for t in "${DONE[@]}"; do
@@ -444,6 +462,7 @@ if [ "$DOJO" = 1 ] && [ ${#DONE[@]} -gt 0 ]; then
         av)      sed "s|^$TARGET/||" "$OUT/clamav.log" > "$OUT/clamav-dd.txt"
                  r="$(dd_reimport "ClamAV Scan" "ClamAV" -F "file=@$OUT/clamav-dd.txt")" ;;
         semgrep) r="$(dd_reimport "Semgrep JSON Report" "Semgrep" -F "file=@$OUT/semgrep.json")" ;;
+        stack)   r="$(python3 -I "$STACK_DIR/bin/stack.py" --sync "$OUT" "$DD_URL" "$DD_TOKEN_FILE" "$PID" 2>&1 | tail -1)" ;;
         trivy)   r="$(dd_reimport "Trivy Scan" "Trivy" -F "file=@$OUT/trivy.json")" ;;
         sonar)   r="$(dd_reimport "SonarQube API Import" "SonarQube" -F "api_scan_configuration=$(dd_sonar_config "$PID")")" ;;
       esac

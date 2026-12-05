@@ -14,6 +14,7 @@ seccheck ~/projects/my-site
 | **Semgrep** | уязвимый код: SQL-инъекции, XSS, секреты в коде, небезопасные настройки (правила OWASP Top 10) |
 | **SonarQube** | уязвимости, баги и code smells, Quality Gate |
 | **Trivy** | зависимости с известными уязвимостями (CVE) из `composer.lock`, `package-lock.json`, `yarn.lock`…; ошибки в Dockerfile / compose; уязвимые пакеты в Docker-образах |
+| **Отчёт о стеке** | на чём работает проект: ОС, веб-сервер, PHP, фреймворк, база данных, фронтенд — точные версии, сроки поддержки, доступные обновления |
 | **DefectDojo** | единый учёт находок всех сканеров: история, дедупликация, отметки «ложное срабатывание» |
 
 Всё работает в Docker. На компьютер ставятся только две команды-обёртки: `seccheck` и `avscan`.
@@ -150,9 +151,10 @@ SCAN_ROOT=/mnt/c/Users/<вы>/projects
 ```bash
 seccheck [опции] [папка]         # проверить папку (по умолчанию текущую) всеми сканерами
   --quick                        # ClamAV пропускает node_modules, vendor, .git, .cache, .direnv
-  --only av,semgrep,sonar,trivy  # только выбранные сканеры
+  --only stack,av,semgrep,sonar,trivy  # только выбранные шаги
   --no-dojo                      # не отправлять результаты в DefectDojo
 
+seccheck stack [папка]           # только стек проекта (версии, сроки поддержки, обновления)
 seccheck image [--all] [--project ИМЯ] <образ>   # проверить Docker-образ на уязвимые пакеты
 seccheck up | down               # запустить / остановить весь стек
 seccheck status                  # контейнеры и последние отчёты
@@ -163,6 +165,18 @@ avscan [--quick] [путь]          # только антивирусная п�
 avscan start | stop | update     # управление демоном ClamAV, обновление сигнатур
 avscan status | logs
 ```
+
+**Стек проекта** (`seccheck stack`, а также первый шаг каждой проверки) — для отчётов об обновлении и аудитов.
+Читает `Dockerfile`, compose-файлы, `composer.lock`, `package-lock.json`, `.nvmrc` и *имена драйверов* из `.env`
+(`DB_CONNECTION`, `CACHE_STORE`…; другие значения не читаются). Если Docker-образ проекта собран, точные версии
+берутся изнутри него (PHP, Apache/Nginx, ОС, расширения PHP), образ запускается без сети. Сроки поддержки — с
+[endoflife.date](https://endoflife.date), последние версии — с endoflife.date, Packagist и npm (отправляются только
+названия продуктов и пакетов). Результат сохраняется в `stack.md` / `stack.json` и показывается в DefectDojo на
+странице проекта — готово для скриншота:
+
+- **Описание** — таблица: компонент, версия, последняя версия, поддержка до, статус (✅ / ⚠️ / ❌);
+- **Technologies** — каждый компонент с версией;
+- **Custom Fields** — ОС, расширения PHP, драйверы, дата проверки (поля, начинающиеся со `Stack`, ведёт seccheck).
 
 **Docker-образы:** `seccheck image my-app:latest` (локальный образ или из реестра). По умолчанию показываются
 только уязвимости, **для которых есть исправление**: обычно они лечатся пересборкой образа с обновлёнными
@@ -184,7 +198,7 @@ avscan status | logs
   Ложные срабатывания отмечайте кнопкой **False Positive**, и они больше не всплывут.
 - **SonarQube** — подробности по коду с подсветкой строк.
 - **Файлы отчётов:** `~/.local/share/seccheck/reports/<проект>/<дата-время>/`
-  (`summary.txt`, `clamav.log`, `semgrep.json`, `semgrep.sarif`, `sonar-scanner.log`, `trivy.txt`, `trivy.json`).
+  (`summary.txt`, `stack.md`, `clamav.log`, `semgrep.json`, `semgrep.sarif`, `sonar-scanner.log`, `trivy.txt`, `trivy.json`).
 
 ## Что исключается из анализа
 

@@ -14,6 +14,7 @@ seccheck ~/projects/my-site
 | **Semgrep** | vulnerable code: SQL injection, XSS, hard-coded secrets, insecure settings (OWASP Top 10 rules) |
 | **SonarQube** | vulnerabilities, bugs and code smells, with a Quality Gate |
 | **Trivy** | dependencies with known vulnerabilities (CVE) from `composer.lock`, `package-lock.json`, `yarn.lock`…; Dockerfile / compose misconfigurations; vulnerable packages in Docker images |
+| **Stack report** | what the project runs on: OS, web server, PHP, framework, database, front-end — exact versions, support dates, available updates |
 | **DefectDojo** | one place for the findings of all scanners: history, de-duplication, false-positive tracking |
 
 Everything runs in Docker. The only things installed on your machine are two wrapper commands, `seccheck` and `avscan`.
@@ -165,9 +166,10 @@ Without touching `PATH` you can always run the scripts directly: `~/CSSD-CyberSe
 ```bash
 seccheck [options] [folder]      # check a folder (default: current dir) with all scanners
   --quick                        # ClamAV skips node_modules, vendor, .git, .cache, .direnv
-  --only av,semgrep,sonar,trivy  # run only the selected scanners
+  --only stack,av,semgrep,sonar,trivy  # run only the selected steps
   --no-dojo                      # do not upload results to DefectDojo
 
+seccheck stack [folder]          # technology stack only (versions, support dates, updates)
 seccheck image [--all] [--project NAME] <image>   # check a Docker image for vulnerable packages
 seccheck up | down               # start / stop the whole stack
 seccheck status                  # containers and latest reports
@@ -198,6 +200,18 @@ DefectDojo/sonar: active 19 (new 19, closed 0, reopened 0)
           http://127.0.0.1:8081/product/1
 ```
 
+**Technology stack** (`seccheck stack`, also the first step of every check) — for update reports and audits.
+It reads `Dockerfile`, compose files, `composer.lock`, `package-lock.json`, `.nvmrc` and the *driver names* from
+`.env` (`DB_CONNECTION`, `CACHE_STORE`…; no other values are read). If the project's Docker image is built, the
+exact versions are taken from inside it (PHP, Apache/Nginx, OS, PHP extensions), started without network.
+Support dates come from [endoflife.date](https://endoflife.date), latest versions from endoflife.date, Packagist
+and npm — only product and package names are sent. The result is written to `stack.md` / `stack.json` and shown
+in DefectDojo on the project page — ready for a screenshot:
+
+- **Description** — the table: component, version, latest version, support until, status (✅ / ⚠️ / ❌);
+- **Technologies** — each component with its version;
+- **Custom Fields** — OS, PHP extensions, drivers, date of the check (fields starting with `Stack` are managed by seccheck).
+
 **Docker images:** `seccheck image my-app:latest` (a local image, or one pulled from a registry). By default only
 vulnerabilities **with an available fix** are reported — usually solved by rebuilding the image with updated
 packages. Base images (Debian, Alpine…) have hundreds of CVEs without a fix yet; `--all` lists them too.
@@ -217,7 +231,7 @@ The project name (used in SonarQube and DefectDojo) is the folder name. For gene
   Mark false positives with **False Positive**, and they will not come back.
 - **SonarQube** — code-level details with highlighted lines.
 - **Report files:** `~/.local/share/seccheck/reports/<project>/<date-time>/`
-  (`summary.txt`, `clamav.log`, `semgrep.json`, `semgrep.sarif`, `sonar-scanner.log`, `trivy.txt`, `trivy.json`).
+  (`summary.txt`, `stack.md`, `clamav.log`, `semgrep.json`, `semgrep.sarif`, `sonar-scanner.log`, `trivy.txt`, `trivy.json`).
 
 ## What is excluded from analysis
 
