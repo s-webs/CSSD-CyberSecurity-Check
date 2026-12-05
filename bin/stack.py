@@ -407,6 +407,39 @@ def markdown(d):
     return "\n".join(L) + "\n"
 
 
+MARK = {"supported": "✓", "up to date": "✓", "security fixes only": "!", "update available": "↑", "EOL": "✗"}
+
+
+def text_table(headers, rows):
+    """Monospace table (DefectDojo strips table styling, but renders code blocks well)."""
+    w = [max(len(str(x)) for x in col) for col in zip(headers, *rows)]
+    line = lambda r: "  ".join(str(x).ljust(w[i]) for i, x in enumerate(r)).rstrip()
+    return [line(headers), "  ".join("─" * n for n in w)] + [line(r) for r in rows]
+
+
+def dojo_description(d):
+    rows = []
+    for r in d["components"]:
+        ver = (r["version"] or "—") + ("*" if r["version"] and not r["exact"] else "")
+        latest = r["update_to"] or ""
+        if r["newest"] and r["newest"] != r["update_to"]:
+            latest = (latest + ", " if latest else "") + "newest " + r["newest"]
+        st = ("%s %s" % (MARK.get(r["status"], ""), r["status"])).strip()
+        rows.append((r["component"], ver, latest or "—", r["support_until"] or "—", st or "—", r["sources"][0] if r["sources"] else "—"))
+    L = ["**Technology stack** — checked %s by seccheck" % d["date"], ""]
+    L += ["    " + x for x in text_table(("Component", "Version", "Latest", "Support until", "Status", "Source"), rows)]
+    L += ["", "\\* version from an image tag or a constraint, not an exact build. "
+          "✓ supported · ! security fixes only · ✗ end of life · ↑ update available"]
+    if d["packages"]:
+        prow = [(p["package"] + (" (dev)" if p["dev"] else ""), p["manager"], p["version"] or "—", p["latest"] or "—",
+                 "↑ update available" if p["outdated"] else "✓") for p in d["packages"]]
+        L += ["", "**Direct dependencies**", ""]
+        L += ["    " + x for x in text_table(("Package", "Manager", "Version", "Latest", ""), prow)]
+    if d["fields"]:
+        L += ["", "**Details**", ""] + ["- **%s:** %s" % (k, v) for k, v in d["fields"].items()]
+    return "\n".join(L) + "\n"
+
+
 def terminal(d):
     w = "%-20s %-12s %-24s %-12s %s"
     print(w % ("COMPONENT", "VERSION", "LATEST", "SUPPORT", "STATUS"))
@@ -429,7 +462,7 @@ def dojo(d, md, url, token, pid):
             raw = r.read()
             return json.loads(raw) if raw else None
 
-    req("PATCH", "products/%s/" % pid, {"description": md})
+    req("PATCH", "products/%s/" % pid, {"description": dojo_description(d)})
     user = req("GET", "users/?username=admin")["results"][0]["id"]
     for t in req("GET", "technologies/?product=%s&limit=1000" % pid)["results"]:
         req("DELETE", "technologies/%s/" % t["id"])
