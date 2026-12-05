@@ -6,9 +6,11 @@
 #     --only av,semgrep,sonar,trivy  run only the selected scanners
 #     --quick                    ClamAV skips node_modules, vendor, .git, .cache, .direnv
 #     --no-dojo                  do not upload results to DefectDojo
-#   seccheck image [--all] [--no-dojo] <image>
+#   seccheck image [--all] [--no-dojo] [--project NAME] <image>
 #                                check a Docker image for known vulnerabilities (Trivy); by default only
-#                                the ones with an available fix, --all also lists unfixed ones
+#                                the ones with an available fix, --all also lists unfixed ones. Results go
+#                                to the project's DefectDojo product (found by the image's compose label,
+#                                or --project NAME), otherwise to a product image_<name>
 #   seccheck up | down           start / stop the whole stack (ClamAV, SonarQube, DefectDojo)
 #   seccheck status              stack state and latest reports
 #   seccheck open [sonar]        open DefectDojo (or SonarQube) in the browser
@@ -63,7 +65,7 @@ EXCL_FILES=('*.min.js' '*.min.mjs' '*.min.css' '*.map')
 die()  { echo "seccheck: $*" >&2; exit 2; }
 info() { echo ">> $*"; }
 compose() { docker compose --project-directory "$STACK_DIR" -f "$STACK_DIR/compose.yaml" "$@"; }
-json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); $1"; }
+json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); $1" "${@:2}"; }
 # name for a one-off scanner container (visible in docker ps / Docker Desktop while it runs);
 # a suffix is added only if another check is running the same scanner right now
 cname() { local n="web-cybersecurity-$1"; docker inspect "$n" >/dev/null 2>&1 && n="$n-$$"; echo "$n"; }
@@ -244,15 +246,30 @@ case "${1:-}" in
     echo "latest reports:"; ls -1dt "$DATA_DIR"/reports/*/* 2>/dev/null | head -5 | sed "s|$HOME|~|;s/^/  /"
     exit 0 ;;
   image)
-    shift; DOJO="${SECCHECK_DEFECTDOJO:-1}"; UNFIXED=(--ignore-unfixed); IMG=""
-    for a in "$@"; do case "$a" in
-      --all) UNFIXED=() ;; --no-dojo) DOJO=0 ;; -*) die "unknown option $a" ;; *) IMG="$a" ;;
-    esac; done
-    [ -n "$IMG" ] || die "usage: seccheck image [--all] [--no-dojo] <image>[:tag]"
+    shift; DOJO="${SECCHECK_DEFECTDOJO:-1}"; UNFIXED=(--ignore-unfixed); IMG=""; PROJECT=""
+    while [ $# -gt 0 ]; do case "$1" in
+      --all) UNFIXED=() ;; --no-dojo) DOJO=0 ;; --project) PROJECT="${2:-}"; shift ;; --project=*) PROJECT="${1#*=}" ;;
+      -*) die "unknown option $1" ;; *) IMG="$1" ;;
+    esac; shift; done
+    [ -n "$IMG" ] || die "usage: seccheck image [--all] [--no-dojo] [--project NAME] <image>[:tag]"
     docker image inspect "$IMG" >/dev/null 2>&1 || { info "pulling $IMG…"; docker pull -q "$IMG" >/dev/null || die "cannot pull $IMG"; }
     repo="${IMG%@*}"; tag="latest"
     case "${repo##*/}" in *:*) tag="${repo##*:}"; repo="${repo%:*}";; esac
-    KEY="image_$(printf %s "$repo" | tr -c 'A-Za-z0-9._-' '_')"; TARGET="docker image $repo"
+    KEY="image_$(printf %s "$repo" | tr -c 'A-Za-z0-9._-' '_')"; TARGET="docker image $repo"; TEST="Trivy image $tag"
+    # an image built by docker compose belongs to a project: put its results into that project's product.
+    # compose turns "e-lib.skma.edu.kz" into "e-lib-skma-edu-kz", so names are compared in that normalised form
+    cproj="$(docker image inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$IMG" 2>/dev/null)"
+    csvc="$(docker image inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$IMG" 2>/dev/null)"
+    if [ -n "$PROJECT" ]; then
+      KEY="$(printf %s "$PROJECT" | tr -c 'A-Za-z0-9._-' '_')"
+    elif [ -n "$cproj" ] && [ "$DOJO" = 1 ] && ( dd_up ) >/dev/null 2>&1; then
+      match="$(dd GET "products/?limit=1000" | json '
+import re,sys
+norm=lambda x: re.sub(r"[^a-z0-9]+","-",x.lower()).strip("-")
+want=norm(sys.argv[1]); print(next((p["name"] for p in d["results"] if norm(p["name"])==want), ""))' "$cproj" 2>/dev/null)"
+      [ -n "$match" ] && KEY="$match"
+    fi
+    [ "${KEY#image_}" = "$KEY" ] && TEST="Trivy image ${csvc:-${repo##*/}}:$tag"
     OUT="$DATA_DIR/reports/$KEY/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$OUT"
     info "Trivy: exporting $IMG…"
     docker save "$IMG" -o "$OUT/image.tar" || die "docker save failed"
@@ -269,12 +286,12 @@ case "${1:-}" in
       echo "Trivy:    ${line%% *} findings ${line#* }, $scope → trivy.txt / trivy.json"; } > "$OUT/summary.txt"
     if [ "$DOJO" = 1 ] && ( dd_up ) >/dev/null 2>&1; then
       PID="$(dd_product)"
-      r="$(dd_reimport "Trivy Scan" "Trivy image $tag" -F "file=@$OUT/trivy.json")"
+      r="$(dd_reimport "Trivy Scan" "$TEST" -F "file=@$OUT/trivy.json")"
       { echo "DefectDojo/trivy: $r"; echo "          $DD_URL/product/$PID"; } >> "$OUT/summary.txt"
     fi
     echo; echo "================ SUMMARY ================"; cat "$OUT/summary.txt"; echo; echo "reports: $OUT"
     [ "${line%% *}" = 0 ] && exit 0 || exit 1 ;;
-  -h|--help|help) sed -n '2,29p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help|help) sed -n '2,31p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 # ---------- scan arguments ----------

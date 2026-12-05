@@ -168,7 +168,7 @@ seccheck [options] [folder]      # check a folder (default: current dir) with al
   --only av,semgrep,sonar,trivy  # run only the selected scanners
   --no-dojo                      # do not upload results to DefectDojo
 
-seccheck image [--all] <image>   # check a Docker image for vulnerable packages
+seccheck image [--all] [--project NAME] <image>   # check a Docker image for vulnerable packages
 seccheck up | down               # start / stop the whole stack
 seccheck status                  # containers and latest reports
 seccheck open [sonar]            # open DefectDojo (or SonarQube) in the browser
@@ -201,7 +201,9 @@ DefectDojo/sonar: active 19 (new 19, closed 0, reopened 0)
 **Docker images:** `seccheck image my-app:latest` (a local image, or one pulled from a registry). By default only
 vulnerabilities **with an available fix** are reported — usually solved by rebuilding the image with updated
 packages. Base images (Debian, Alpine…) have hundreds of CVEs without a fix yet; `--all` lists them too.
-Results go to the DefectDojo product `image_<name>`, one test per tag.
+An image built by Docker Compose is matched to its project by the compose label (compose turns `my.site` into
+`my-site`), and its results are added to that project's DefectDojo product as a test `Trivy image <service>:<tag>`.
+Pass `--project NAME` to choose the product yourself; other images get a product `image_<name>`.
 
 **Exit code:** `0` no findings, `1` findings or a failed Quality Gate, `2` error — so `seccheck` works in scripts and CI.
 
