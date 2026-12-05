@@ -44,7 +44,7 @@ Supported platforms: **Linux** and **Windows 10/11 via WSL2**.
 |---|---|
 | OS | Linux (x86-64), or Windows 10/11 with WSL2 |
 | Docker | Docker Engine with the `docker compose` v2 plugin, or Docker Desktop |
-| Memory for Docker | **12 GB or more** (SonarQube ~2 GB, ClamAV ~1 GB, DefectDojo ~1 GB, two PostgreSQL databases) |
+| Memory for Docker | **8 GB minimum**, 12 GB recommended for large projects (measured: ~5 GB idle, ~7.2 GB peak during a check — see [Memory usage](#memory-usage)) |
 | Disk | ~5 GB for images, ~1 GB for the ClamAV signature database |
 | Tools | `git`, `curl`, `openssl`, `python3` (preinstalled on most distributions) |
 | Kernel setting | `vm.max_map_count ≥ 262144` (required by SonarQube's Elasticsearch) |
@@ -112,7 +112,7 @@ explicitly, create `C:\Users\<you>\.wslconfig`:
 
 ```ini
 [wsl2]
-memory=12GB
+memory=8GB      # minimum; 12GB for large projects
 # only if install.sh warns about vm.max_map_count:
 kernelCommandLine = "sysctl.vm.max_map_count=524288"
 ```
@@ -292,6 +292,23 @@ runs that many `clamdscan` processes in parallel, which spreads the load over th
 
 Containers **do not start on boot** (`restart: "no"`). The first `seccheck` / `avscan` or `seccheck up` starts them,
 so the stack uses no memory while you do not need it.
+
+## Memory usage
+
+Measured on a full check of a ~5k-line Laravel project (1,168 files, 10 threads):
+
+| Component | Peak | When |
+|---|---|---|
+| SonarQube server | 3.0 GB | always, while the stack is up |
+| sonar-scanner | 2.0 GB | only during the Sonar step (~1 min) |
+| ClamAV daemon | 1.0 GB | always: signatures are kept in memory |
+| Semgrep | 0.7 GB | only during the Semgrep step |
+| DefectDojo (6 containers) | 1.2 GB | always, while the stack is up |
+| **Idle stack** | **~5.1 GB** | |
+| **Peak during a check** | **~7.2 GB** | scanners run one after another |
+
+Less memory: `--no-dojo` with the `dd-*` containers stopped saves ~1.2 GB; `--only av,semgrep` needs only ~2 GB
+(no SonarQube).
 
 ## Maintenance and uninstall
 

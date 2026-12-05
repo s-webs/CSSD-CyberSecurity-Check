@@ -40,9 +40,9 @@ if command -v docker >/dev/null; then
   if docker compose version >/dev/null 2>&1; then ok "docker compose $(docker compose version --short)"
   else fail "docker compose v2 is required"; fi
   if docker info >/dev/null 2>&1; then
-    mem=$(docker info --format '{{.MemTotal}}'); gb=$((mem / 1024 / 1024 / 1024))
-    if [ "$gb" -ge 10 ]; then ok "Docker memory: ${gb} GB"
-    else warn "Docker has ${gb} GB of memory, 12+ GB recommended (SonarQube + DefectDojo + ClamAV)"; fi
+    mem=$(docker info --format '{{.MemTotal}}'); mib=$((mem / 1024 / 1024)); gb=$(( (mib + 512) / 1024 ))
+    if [ "$mib" -ge 7500 ]; then ok "Docker memory: ${gb} GB (8 GB minimum, 12 GB recommended)"
+    else warn "Docker has ${gb} GB of memory, at least 8 GB is needed (SonarQube + DefectDojo + ClamAV)"; fi
     mmc=$(docker run --rm alpine sysctl -n vm.max_map_count 2>/dev/null || echo 0)
     if [ "$mmc" -ge 262144 ]; then ok "vm.max_map_count=$mmc"
     else warn "vm.max_map_count=$mmc, SonarQube needs ≥ 262144 (see README → Requirements)"; fi
