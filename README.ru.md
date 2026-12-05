@@ -13,6 +13,7 @@ seccheck ~/projects/my-site
 | **ClamAV** | вредоносные файлы: веб-шеллы, трояны, заражённые документы и архивы |
 | **Semgrep** | уязвимый код: SQL-инъекции, XSS, секреты в коде, небезопасные настройки (правила OWASP Top 10) |
 | **SonarQube** | уязвимости, баги и code smells, Quality Gate |
+| **Trivy** | зависимости с известными уязвимостями (CVE) из `composer.lock`, `package-lock.json`, `yarn.lock`…; ошибки в Dockerfile / compose; уязвимые пакеты в Docker-образах |
 | **DefectDojo** | единый учёт находок всех сканеров: история, дедупликация, отметки «ложное срабатывание» |
 
 Всё работает в Docker. На компьютер ставятся только две команды-обёртки: `seccheck` и `avscan`.
@@ -149,9 +150,10 @@ SCAN_ROOT=/mnt/c/Users/<вы>/projects
 ```bash
 seccheck [опции] [папка]         # проверить папку (по умолчанию текущую) всеми сканерами
   --quick                        # ClamAV пропускает node_modules, vendor, .git, .cache, .direnv
-  --only av,semgrep,sonar        # только выбранные сканеры
+  --only av,semgrep,sonar,trivy  # только выбранные сканеры
   --no-dojo                      # не отправлять результаты в DefectDojo
 
+seccheck image [--all] <образ>   # проверить Docker-образ на уязвимые пакеты
 seccheck up | down               # запустить / остановить весь стек
 seccheck status                  # контейнеры и последние отчёты
 seccheck open [sonar]            # открыть DefectDojo (или SonarQube) в браузере
@@ -161,6 +163,11 @@ avscan [--quick] [путь]          # только антивирусная п�
 avscan start | stop | update     # управление демоном ClamAV, обновление сигнатур
 avscan status | logs
 ```
+
+**Docker-образы:** `seccheck image my-app:latest` (локальный образ или из реестра). По умолчанию показываются
+только уязвимости, **для которых есть исправление**: обычно они лечатся пересборкой образа с обновлёнными
+пакетами. В базовых образах (Debian, Alpine…) сотни CVE, для которых исправлений ещё нет; `--all` покажет и их.
+Результаты попадают в продукт DefectDojo `image_<имя>`, по тесту на каждый тег.
 
 **Код выхода:** `0` — замечаний нет, `1` — есть находки или не пройден Quality Gate, `2` — ошибка.
 Поэтому `seccheck` можно использовать в скриптах и CI.
@@ -175,7 +182,7 @@ avscan status | logs
   Ложные срабатывания отмечайте кнопкой **False Positive**, и они больше не всплывут.
 - **SonarQube** — подробности по коду с подсветкой строк.
 - **Файлы отчётов:** `~/.local/share/seccheck/reports/<проект>/<дата-время>/`
-  (`summary.txt`, `clamav.log`, `semgrep.json`, `semgrep.sarif`, `sonar-scanner.log`).
+  (`summary.txt`, `clamav.log`, `semgrep.json`, `semgrep.sarif`, `sonar-scanner.log`, `trivy.txt`, `trivy.json`).
 
 ## Что исключается из анализа
 
@@ -198,6 +205,10 @@ public/vendor-js/*.js
 
 ClamAV проверяет **всё** (кроме того, что пропускает `--quick`): вредоносный файл может лежать где угодно.
 
+Trivy читает **lock-файлы** (включая dev-зависимости: фронтенд-библиотеки часто попадают в бандл), поэтому
+`vendor` и `node_modules` пропускаются — держите lock-файлы в репозитории. Чтобы принять известную находку,
+впишите её ID (например, `CVE-2026-12345` или `DS-0026`) в файл `.trivyignore` в корне проекта или отметьте её в DefectDojo.
+
 ## Настройки
 
 Переменные окружения:
@@ -209,6 +220,7 @@ ClamAV проверяет **всё** (кроме того, что пропуск
 | `SECCHECK_EXCLUDE` | — | доп. исключения через запятую |
 | `SECCHECK_SEMGREP_CONFIGS` | `p/default p/secrets p/owasp-top-ten` | наборы правил Semgrep |
 | `SECCHECK_SONAR_TYPES` | `BUG,VULNERABILITY,CODE_SMELL` | что из SonarQube отдавать в DefectDojo |
+| `SECCHECK_TRIVY_IMAGE` | закреплённый `aquasec/trivy:0.76.2@sha256:…` | образ Trivy (меняйте только на другой проверенный digest) |
 | `SECCHECK_DEFECTDOJO` | `1` | `0` — не отправлять в DefectDojo |
 | `AVSCAN_THREADS` | `10` | потоков для отдельного запуска `avscan` |
 
@@ -225,6 +237,11 @@ ClamAV проверяет **всё** (кроме того, что пропуск
   (права `600`) и `~/.config/seccheck/`. Общеизвестные ключи из примера DefectDojo не используются.
 - **Образы DefectDojo скачиваются с Docker Hub** (`DD_IMAGE_REGISTRY=docker.io`), а не с `registry.defectdojo.com`,
   который записывает IP каждого скачивания.
+- **Trivy закреплён по digest**, его подпись проверена cosign по пайплайну релизов `aquasecurity/trivy`.
+  В марте 2026 злоумышленники опубликовали вредоносные релизы Trivy (0.69.4–0.69.6,
+  [GHSA-69fq-xp46-6x23](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23)),
+  поэтому плавающие теги вроде `latest` не используются. Телеметрия и проверка версий Trivy отключены;
+  базу уязвимостей он скачивает с `mirror.gcr.io` / `ghcr.io`.
 - Semgrep запускается с `--metrics=off`, телеметрия SonarQube выключена. Semgrep скачивает правила с semgrep.dev,
   ваш код никуда не отправляется.
 
@@ -262,6 +279,7 @@ CSSD-CyberSecurity-Check/
 | sonar-scanner | 2,0 ГБ | только на этапе Sonar (~1 мин) |
 | Демон ClamAV | 1,0 ГБ | всегда: сигнатуры держатся в памяти |
 | Semgrep | 0,7 ГБ | только на этапе Semgrep |
+| Trivy | ~0,2 ГБ | только на этапе Trivy |
 | DefectDojo (6 контейнеров) | 1,2 ГБ | всегда, пока стек запущен |
 | **Стек в простое** | **~5,1 ГБ** | |
 | **Пик во время проверки** | **~7,2 ГБ** | сканеры работают по очереди |
@@ -282,7 +300,7 @@ docker compose pull && seccheck down && seccheck up   # обновить обр�
 ```bash
 cd ~/CSSD-CyberSecurity-Check
 docker compose --profile tools down -v
-docker volume rm web-cybersecurity-scanner-cache
+docker volume rm web-cybersecurity-scanner-cache web-cybersecurity-trivy-cache
 rm -f ~/.local/bin/seccheck ~/.local/bin/avscan
 rm -rf ~/.config/seccheck ~/.local/share/seccheck ~/.local/share/avscan
 ```
@@ -311,6 +329,7 @@ rm -rf ~/.config/seccheck ~/.local/share/seccheck ~/.local/share/avscan
 | [Semgrep Community Edition](https://github.com/semgrep/semgrep) | LGPL-2.1; правила из реестра: [Semgrep Rules License](https://semgrep.dev/legal/rules-license) |
 | [SonarQube Community Build](https://www.sonarsource.com/open-source-editions/) | LGPL-3.0 |
 | [SonarScanner CLI](https://github.com/SonarSource/sonar-scanner-cli) | LGPL-3.0 |
+| [Trivy](https://github.com/aquasecurity/trivy) | Apache-2.0 |
 | [DefectDojo](https://github.com/DefectDojo/django-DefectDojo) | BSD-3-Clause |
 | [PostgreSQL](https://www.postgresql.org/) | PostgreSQL License |
 | [Valkey](https://valkey.io/) | BSD-3-Clause |
