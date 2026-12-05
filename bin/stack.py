@@ -19,12 +19,12 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import date
+from datetime import datetime, timezone
 
 UA = {"User-Agent": "cssd-cybersecurity-check-stack"}
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "seccheck", "http")
 SKIP_DIRS = {"vendor", "node_modules", ".git", ".cache", ".direnv", "storage"}
-TODAY = date.today().isoformat()
+TODAY = datetime.now(timezone.utc).date().isoformat()  # DefectDojo compares in UTC
 
 # component -> (endoflife.date product, how many version parts form a release cycle, website)
 KNOWN = {
@@ -442,6 +442,9 @@ def text_table(headers, rows):
     return [line(headers), "  ".join("─" * n for n in w)] + [line(r) for r in rows]
 
 
+DOJO_LIMIT = 3900
+
+
 def dojo_description(d):
     rows = []
     for r in d["components"]:
@@ -455,14 +458,26 @@ def dojo_description(d):
     L += ["    " + x for x in text_table(("Component", "Version", "Latest", "Support until", "Status", "Source"), rows)]
     L += ["", "\\* version from an image tag or a constraint, not an exact build. "
           "✓ supported · ! security fixes only · ✗ end of life · ↑ update available"]
-    if d["packages"]:
-        prow = [(p["package"] + (" (dev)" if p["dev"] else ""), p["manager"], p["version"] or "—", p["latest"] or "—",
-                 "↑ update available" if p["outdated"] else "✓") for p in d["packages"]]
-        L += ["", "**Direct dependencies**", ""]
-        L += ["    " + x for x in text_table(("Package", "Manager", "Version", "Latest", ""), prow)]
+    tail = []
     if d["fields"]:
-        L += ["", "**Details**", ""] + ["- **%s:** %s" % (k, v) for k, v in d["fields"].items()]
-    return "\n".join(L) + "\n"
+        tail = ["", "**Details**", ""] + ["- **%s:** %s" % (k, v) for k, v in d["fields"].items()]
+
+    def build(pkgs, note=""):
+        out = list(L)
+        if pkgs:
+            prow = [(p["package"] + (" (dev)" if p["dev"] else ""), p["manager"], p["version"] or "—", p["latest"] or "—",
+                     "↑ update available" if p["outdated"] else "✓") for p in pkgs]
+            out += ["", "**Direct dependencies**" + note, ""]
+            out += ["    " + x for x in text_table(("Package", "Manager", "Version", "Latest", ""), prow)]
+        return "\n".join(out + tail) + "\n"
+
+    # DefectDojo limits a product description to 4000 characters: on overflow keep only the outdated packages
+    text = build(d["packages"])
+    if len(text) > DOJO_LIMIT:
+        text = build([p for p in d["packages"] if p["outdated"]], " (only those with updates; full list in stack.md)")
+    if len(text) > DOJO_LIMIT:
+        text = text[:DOJO_LIMIT - 20].rsplit("\n", 1)[0] + "\n…(truncated)\n"
+    return text
 
 
 def terminal(d):

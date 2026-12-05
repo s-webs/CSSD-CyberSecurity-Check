@@ -156,7 +156,7 @@ dd_product() {  # product = project; created on the first check
   local pt pid
   pt="$(dd_id "product_types/?name=$DD_PRODUCT_TYPE")"
   [ -n "$pt" ] || pt="$(dd POST product_types/ -F "name=$DD_PRODUCT_TYPE" | json 'print(d["id"])')"
-  pid="$(dd_id "products/?name=$KEY")"
+  pid="$(dd_id "products/?name_exact=$KEY")"
   [ -n "$pid" ] || pid="$(dd POST products/ -F "name=$KEY" -F "prod_type=$pt" \
                             -F "description=seccheck results for $TARGET" | json 'print(d["id"])')"
   echo "$pid"
@@ -182,7 +182,7 @@ dd_reimport() {  # dd_reimport "Scan Type" "Test title" [curl -F …]
   local type="$1" title="$2"; shift 2
   dd POST reimport-scan/ -F "scan_type=$type" -F "test_title=$title" \
     -F "product_type_name=$DD_PRODUCT_TYPE" -F "product_name=$KEY" -F "engagement_name=$DD_ENGAGEMENT" \
-    -F auto_create_context=true -F close_old_findings=true -F "scan_date=$(date +%F)" \
+    -F auto_create_context=true -F close_old_findings=true -F "scan_date=$(date -u +%F)" \
     -F minimum_severity=Info -F active=true -F verified=false "$@" 2>&1 \
   | json '
 s=d.get("statistics",{}); dl=s.get("delta",{})
