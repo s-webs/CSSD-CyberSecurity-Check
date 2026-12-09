@@ -165,6 +165,19 @@ services:
       - dd_valkey:/data
     restart: "no"
 
+  # the UI name (SECCHECK_UI_NAME, default seccheck.local) without a port: 127.0.0.2:80 -> the UI on the host (bin/ui.py, 127.0.0.1:8765).
+  # 127.0.0.2, because 127.0.0.1:80 is used by other local sites; /etc/hosts: "127.0.0.2 <name>"
+  ui-proxy:
+    image: nginx:alpine
+    container_name: web-cybersecurity-ui-proxy
+    ports:
+      - "127.0.0.2:80:80"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./ui-proxy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: "no"
+
 volumes:
   clamav_db:
     name: web-cybersecurity-clamav-db

@@ -13,9 +13,13 @@
 #                                the ones with an available fix, --all also lists unfixed ones. Results go
 #                                to the project's DefectDojo product (found by the image's compose label,
 #                                or --project NAME), otherwise to a product image_<name>
+#   seccheck ui                  local web UI (http://seccheck.local (name: SECCHECK_UI_NAME) after one /etc/hosts line (127.0.0.2, port 80 via the ui-proxy container), or http://127.0.0.1:8765; port: SECCHECK_UI_PORT): pick project folders,
+#                                run the checks one after another (queue), progress bars, PDF reports.
+#                                Started by "seccheck up" in the background (log: ~/.local/share/seccheck/ui/ui.log)
+#                                and stopped by "seccheck down"; this command runs it in the foreground
 #   seccheck up | down           start / stop the whole stack (ClamAV, SonarQube, DefectDojo)
 #   seccheck status              stack state and latest reports
-#   seccheck open [sonar]        open DefectDojo (or SonarQube) in the browser
+#   seccheck open [sonar|ui]     open DefectDojo (or SonarQube) in the browser
 #   seccheck creds               DefectDojo and SonarQube logins/passwords
 #
 # The project is mounted into the containers READ-ONLY; nothing in it is changed.
@@ -230,11 +234,38 @@ for r in d.get("Results") or []:
             print("  %-8s %-20s %s  (%s)" % (m.get("Severity"), m.get("ID"), m.get("Title"), r.get("Target")))' < "$1"
 }
 
+# ---------- web UI (bin/ui.py): started with the stack, stopped with it ----------
+UI_PORT="${SECCHECK_UI_PORT:-8765}"; UI_URL="http://127.0.0.1:$UI_PORT"; UI_PID="$DATA_DIR/ui/ui.pid"
+ui_ok() { curl -fsS -o /dev/null --max-time 2 "$UI_URL/api/history" 2>/dev/null; }
+# name of the UI: SECCHECK_UI_NAME in the environment or in .env, default seccheck.local
+UI_NAME="${SECCHECK_UI_NAME:-$(env_get SECCHECK_UI_NAME)}"; UI_NAME="${UI_NAME:-seccheck.local}"; export SECCHECK_UI_NAME="$UI_NAME"
+ui_name_hint() {   # the name needs one line in /etc/hosts (root); nothing else is touched
+  getent hosts "$UI_NAME" 2>/dev/null | grep -q '^127\.0\.0\.2 ' && return 0
+  info "name $UI_NAME is not set up yet, run once:  echo '127.0.0.2 $UI_NAME' | sudo tee -a /etc/hosts"
+}
+ui_up() {
+  ui_name_hint
+  compose up -d ui-proxy >/dev/null 2>&1 || info "ui-proxy (port 80 of $UI_NAME) did not start: docker compose logs ui-proxy"
+  ui_ok && { info "UI: http://$UI_NAME"; return 0; }
+  mkdir -p "$DATA_DIR/ui"
+  setsid nohup python3 -I "$STACK_DIR/bin/ui.py" >> "$DATA_DIR/ui/ui.log" 2>&1 < /dev/null &
+  echo $! > "$UI_PID"
+  for _ in $(seq 1 20); do ui_ok && { info "UI: http://$UI_NAME"; return 0; }; sleep 0.3; done
+  info "UI did not start, see $DATA_DIR/ui/ui.log"
+}
+ui_down() {   # SIGTERM: ui.py stops the check that is running right now, too
+  [ -s "$UI_PID" ] && kill "$(cat "$UI_PID")" 2>/dev/null; rm -f "$UI_PID"; return 0
+}
+
 # ---------- management commands ----------
 case "${1:-}" in
-  up)    "$AVSCAN" start; sonar_up; dd_up; exit 0 ;;
-  down)  compose stop; exit 0 ;;
-  open)  if [ "${2:-}" = sonar ]; then sonar_up; u="$SONAR_URL"; else dd_up; u="$DD_URL"; fi
+  up)    "$AVSCAN" start; sonar_up; dd_up; ui_up; exit 0 ;;
+  down)  ui_down; compose stop; exit 0 ;;
+  open)  case "${2:-}" in
+           sonar) sonar_up; u="$SONAR_URL" ;;
+           ui)    ui_up; u="http://$UI_NAME"; getent hosts "$UI_NAME" >/dev/null 2>&1 || u="$UI_URL" ;;
+           *)     dd_up; u="$DD_URL" ;;
+         esac
          open_url "$u"; echo "$u"; exit 0 ;;
   creds) ensure_env
          echo "DefectDojo  $DD_URL  login: admin  password: $(env_get DD_ADMIN_PASSWORD)"
@@ -245,8 +276,10 @@ case "${1:-}" in
     echo "stack ($STACK_DIR):"; compose ps -a --format '  {{.Name}}: {{.Status}}' 2>/dev/null
     echo "SonarQube:  $(sonar_status || true) ${SONAR_URL}"
     echo "DefectDojo: $(dd_ok && echo UP || echo 'not running') ${DD_URL}"
+    echo "UI:         $(ui_ok && echo UP || echo 'not running') http://${UI_NAME} (${UI_URL})"
     echo "latest reports:"; ls -1dt "$DATA_DIR"/reports/*/* 2>/dev/null | head -5 | sed "s|$HOME|~|;s/^/  /"
     exit 0 ;;
+  ui) shift; exec python3 -I "$STACK_DIR/bin/ui.py" "$@" ;;
   stack) shift; exec "$SELF" --only stack "$@" ;;
   image)
     shift; DOJO="${SECCHECK_DEFECTDOJO:-1}"; UNFIXED=(--ignore-unfixed); IMG=""; PROJECT=""
