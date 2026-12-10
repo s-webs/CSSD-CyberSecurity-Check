@@ -74,9 +74,50 @@ def bundles(target):
                     pass
 
 
+def prodimages(target):
+    """Production images of a project, from its production compose file (SECCHECK_PROD_COMPOSE or the usual
+    names). Prints tab-separated lines: build<TAB>image<TAB>context<TAB>dockerfile<TAB>target for images the
+    project builds, pull<TAB>image for the others. ${VAR:-default} takes the default; the file is read as YAML
+    and never interpolated, so secrets from .env.production are not needed. Exit 3: no production compose file."""
+    import re
+    try:
+        import yaml
+    except ImportError:
+        sys.exit("PyYAML is not installed")
+    names = [os.environ["SECCHECK_PROD_COMPOSE"]] if os.environ.get("SECCHECK_PROD_COMPOSE") else [
+        "docker-compose.prod.yml", "docker-compose.prod.yaml", "docker-compose.production.yml",
+        "compose.prod.yml", "compose.prod.yaml", "compose.production.yml"]
+    path = next((os.path.join(target, n) for n in names if os.path.isfile(os.path.join(target, n))), None)
+    if not path:
+        sys.exit(3)
+    with open(path) as fh:
+        doc = yaml.safe_load(fh) or {}
+
+    def sub(v):
+        v = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^}]*)\}", r"\1", str(v))
+        return None if "$" in v else v
+    seen = set()
+    for svc in (doc.get("services") or {}).values():
+        img = sub(svc["image"]) if svc.get("image") else None
+        b = svc.get("build")
+        if b is not None:
+            b = {"context": b} if isinstance(b, str) else b
+            ctx = os.path.normpath(os.path.join(target, b.get("context", ".")))
+            line = ("build", img or "", ctx, os.path.join(ctx, b.get("dockerfile", "Dockerfile")), b.get("target", ""))
+        elif img:
+            line = ("pull", img)
+        else:
+            continue
+        if line not in seen:
+            seen.add(line)
+            print("\t".join(line))
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd == "chunk":
+    if cmd == "prodimages":
+        prodimages(sys.argv[2])
+    elif cmd == "chunk":
         chunk(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5] == "1")
     elif cmd == "bundles":
         bundles(sys.argv[2])

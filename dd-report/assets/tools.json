@@ -1,0 +1,36 @@
+{
+  "_comment": "Tools shown in the report preface. Update versions after upgrading the stack (seccheck prints them).",
+  "tools": [
+    {
+      "name": "ClamAV", "logo": "clamav", "version": "1.5.5", "license": "GPL-2.0", "vendor": "Cisco Talos",
+      "scan_type": "ClamAV Scan",
+      "purpose": "Антивирусная проверка всех файлов проекта: вредоносный код, веб-шеллы, заражённые загрузки."
+    },
+    {
+      "name": "Semgrep CE", "logo": "semgrep", "version": "1.187.0", "license": "LGPL-2.1", "vendor": "Semgrep, Inc.",
+      "scan_type": "Semgrep JSON Report",
+      "purpose": "Статический анализ безопасности (SAST): поиск опасных конструкций — инъекций, небезопасной криптографии, утечек секретов."
+    },
+    {
+      "name": "SonarQube Community Build", "logo": "sonarqube", "version": "26.12", "license": "LGPL-3.0", "vendor": "SonarSource",
+      "scan_type": "SonarQube API Import",
+      "purpose": "Анализ качества и надёжности кода: ошибки, уязвимые места, потенциальные сбои, сопровождаемость."
+    },
+    {
+      "name": "Trivy", "logo": "trivy", "version": "0.76.2", "license": "Apache-2.0", "vendor": "Aqua Security",
+      "scan_type": "Trivy Scan",
+      "purpose": "Поиск известных уязвимостей (CVE) в зависимостях и Docker-образе, проверка конфигурации Dockerfile."
+    },
+    {
+      "name": "DefectDojo", "logo": "defectdojo", "version": "", "license": "BSD-3-Clause", "vendor": "OWASP / DefectDojo Inc.",
+      "scan_type": "",
+      "purpose": "Сбор результатов всех инструментов в одном месте, учёт истории находок и формирование этого отчёта."
+    }
+  ],
+  "scan_types": {
+    "ClamAV Scan":          {"tool": "ClamAV",    "logo": "clamav",    "section": "Антивирусная проверка"},
+    "Semgrep JSON Report":  {"tool": "Semgrep",   "logo": "semgrep",   "section": "Статический анализ безопасности"},
+    "SonarQube API Import": {"tool": "SonarQube", "logo": "sonarqube", "section": "Качество и надёжность кода"},
+    "Trivy Scan":           {"tool": "Trivy",     "logo": "trivy",     "section": "Уязвимости зависимостей и образа"}
+  }
+}

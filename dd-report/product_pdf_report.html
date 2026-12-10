@@ -1,0 +1,370 @@
+{% load seccheck_report %}{% seccheck_report product findings as R %}{% seccheck_logo "defectdojo" as dd_logo %}{% seccheck_logo "defectdojo-symbol" as dd_symbol %}<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="generator" content="seccheck-report (DefectDojo template)">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Анализ исходного кода — {{ product.name }}</title>
+<style>
+  :root {
+    --ink: #101828; --ink-2: #344054; --muted: #667085; --line: #e4e7ec; --soft: #f8f9fb;
+    --brand: #cc3a00; --brand-soft: #fff4ed; --accent: #1d2b4f;
+    --ok: #067647; --ok-soft: #ecfdf3; --bad: #b42318; --bad-soft: #fef3f2;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { margin: 0; color: var(--ink); background: #eef0f4;
+         font: 10.5pt/1.5 "Inter", "Segoe UI", "Roboto", "Noto Sans", "Helvetica Neue", Arial, sans-serif; }
+  h1, h2, h3, h4 { margin: 0; line-height: 1.25; color: var(--accent); }
+  h2 { font-size: 19pt; font-weight: 700; margin-bottom: 4mm; }
+  h2 .num { color: var(--brand); margin-right: 3mm; }
+  h3 { font-size: 13pt; font-weight: 650; margin: 7mm 0 3mm; }
+  p { margin: 0 0 3mm; }
+  .muted { color: var(--muted); }
+  .lead { font-size: 11.5pt; color: var(--ink-2); }
+  img { display: block; }
+
+  /* ---------- running header / footer (repeated on every printed page) ---------- */
+  .run-head, .run-foot { display: flex; align-items: center; gap: 4mm; color: var(--muted); font-size: 8.5pt; }
+  .run-head { border-bottom: 1.5px solid var(--brand); padding-bottom: 2.5mm; }
+  .run-head img { height: 5mm; }
+  .run-head .t { margin-left: auto; text-align: right; }
+  .run-foot { border-top: 1px solid var(--line); padding-top: 2mm; }
+  .run-foot img { height: 4.5mm; }
+  .run-foot .conf { margin-left: auto; }
+
+  /* ---------- pages ---------- */
+  .page { background: #fff; }
+  .break { break-before: page; }
+  @media screen {
+    .run-head, .run-foot { max-width: 210mm; margin: 0 auto; background: #fff; padding-left: 16mm; padding-right: 16mm; }
+    .run-head { position: sticky; top: 0; z-index: 5; padding-top: 4mm; margin-top: 8mm; }
+    .run-foot { padding-bottom: 4mm; margin-bottom: 8mm; }
+    main { max-width: 210mm; margin: 0 auto; background: #fff; box-shadow: 0 1px 3px rgba(16,24,40,.08); }
+    .page { padding: 10mm 16mm; }
+    .page + .page, .page.break { border-top: 8mm solid #eef0f4; }
+  }
+  table.layout, table.layout > * > tr > td { border: 0; padding: 0; font-size: inherit; }
+  table.layout { width: 100%; }
+  @page { size: A4; margin: 9mm 15mm 7mm 15mm;
+          @bottom-right { content: "стр. " counter(page) " из " counter(pages); font: 8pt sans-serif; color: #667085; } }
+  @media screen { .sp-top, .sp-bot { display: none; } }
+  @media print {
+    body { background: #fff; }
+    .run-head { position: fixed; top: 0; left: 0; right: 0; height: 10mm; }
+    .run-foot { position: fixed; bottom: 0; left: 0; right: 0; height: 8mm; }
+    .sp-top { height: 17mm; }
+    .sp-bot { height: 13mm; }
+  }
+
+  /* ---------- cover ---------- */
+  .cover { min-height: 238mm; display: flex; flex-direction: column; }
+  .cover .kicker { margin-top: 18mm; font-size: 10pt; letter-spacing: .18em; text-transform: uppercase; color: var(--brand); font-weight: 700; }
+  .cover h1 { margin-top: 5mm; font-size: 28pt; font-weight: 750; line-height: 1.15; }
+  .cover h1 .proj { display: block; color: var(--brand); margin-top: 2mm; word-break: break-word; }
+  .cover .sub { margin-top: 6mm; font-size: 12.5pt; color: var(--ink-2); max-width: 150mm; }
+  .cover .facts { margin-top: 14mm; display: grid; grid-template-columns: 1fr 1fr; gap: 0; border-top: 1px solid var(--line); }
+  .cover .facts div { padding: 3.5mm 0; border-bottom: 1px solid var(--line); }
+  .cover .facts dt { font-size: 8.5pt; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  .cover .facts dd { margin: .5mm 0 0; font-size: 11.5pt; font-weight: 600; }
+  .cover .tools { margin-top: auto; }
+  .cover .tools .lbl { font-size: 8.5pt; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin-bottom: 4mm; }
+  .logos { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3mm; }
+  .logo-tile { border: 1px solid var(--line); border-radius: 3mm; height: 27mm; padding: 3mm; display: flex; flex-direction: column;
+               align-items: center; justify-content: center; gap: 2mm; background: #fff; }
+  .logo-tile img { max-width: 100%; max-height: 12mm; object-fit: contain; }
+  .logo-tile span { font-size: 8pt; color: var(--muted); text-align: center; }
+
+  /* ---------- preface ---------- */
+  .note { border-left: 3px solid var(--brand); background: var(--brand-soft); padding: 4mm 5mm; border-radius: 0 2mm 2mm 0; margin: 5mm 0; }
+  .note b { color: var(--brand); }
+  ul.limits { margin: 0 0 4mm; padding-left: 5mm; }
+  ul.limits li { margin-bottom: 1.5mm; }
+  .tool-row { display: grid; grid-template-columns: 34mm 1fr; gap: 5mm; padding: 3.5mm 0; border-bottom: 1px solid var(--line); break-inside: avoid; }
+  .tool-row .lg { height: 12mm; display: flex; align-items: center; justify-content: center; border: 1px solid var(--line); border-radius: 2mm; padding: 2mm; }
+  .tool-row .lg img { max-width: 100%; max-height: 8mm; }
+  .tool-row .nm { font-weight: 650; color: var(--accent); }
+  .tool-row .tags { font-size: 8.5pt; color: var(--muted); }
+
+  /* ---------- tables ---------- */
+  table { width: 100%; border-collapse: collapse; font-size: 9.5pt; }
+  th { text-align: left; font-size: 8pt; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600;
+       padding: 2.2mm 2.5mm; border-bottom: 1.5px solid var(--accent); }
+  td { padding: 2.2mm 2.5mm; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr { break-inside: avoid; }
+  thead { display: table-header-group; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.c, th.c { text-align: center; }
+  tr.total td { font-weight: 700; border-top: 1.5px solid var(--accent); border-bottom: 0; }
+  .zero { color: #c0c5cf; }
+  dl.meta { display: grid; grid-template-columns: 45mm 1fr; margin: 0; font-size: 9.5pt; }
+  dl.meta dt { color: var(--muted); padding: 1.8mm 0; border-bottom: 1px solid var(--line); }
+  dl.meta dd { margin: 0; padding: 1.8mm 0; border-bottom: 1px solid var(--line); word-break: break-word; }
+
+  /* ---------- summary ---------- */
+  .verdict { display: flex; gap: 5mm; align-items: center; padding: 5mm 6mm; border-radius: 3mm; margin: 2mm 0 6mm; }
+  .verdict.ok { background: var(--ok-soft); border: 1px solid #abefc6; }
+  .verdict.bad { background: var(--bad-soft); border: 1px solid #fecdca; }
+  .verdict .ic { width: 11mm; height: 11mm; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+                 color: #fff; font-size: 15pt; font-weight: 700; flex: none; }
+  .verdict.ok .ic { background: var(--ok); } .verdict.bad .ic { background: var(--bad); }
+  .verdict .tt { font-size: 12.5pt; font-weight: 700; }
+  .verdict.ok .tt { color: var(--ok); } .verdict.bad .tt { color: var(--bad); }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3mm; margin-bottom: 4mm; }
+  .kpi { border: 1px solid var(--line); border-radius: 3mm; padding: 4mm; }
+  .kpi .v { font-size: 22pt; font-weight: 750; color: var(--accent); line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .kpi .l { font-size: 8.5pt; color: var(--muted); margin-top: 1mm; }
+  .kpi.ok .v { color: var(--ok); } .kpi.bad .v { color: var(--bad); }
+  .chart { width: 100%; height: auto; display: block; }
+  .chart .grid { stroke: #eaecf0; stroke-width: 1; }
+  .chart .ax { fill: #667085; font-size: 9px; font-family: inherit; }
+  .chart .val { fill: #1d2b4f; font-size: 9.5px; font-weight: 700; font-family: inherit; }
+  .chart .bar { fill: #cc3a00; } .chart .bar-zero { fill: #067647; }
+  .card { border: 1px solid var(--line); border-radius: 3mm; padding: 4mm 5mm; break-inside: avoid; }
+  .keep { break-inside: avoid; }
+  h3 { break-after: avoid; }
+  .card h4 { font-size: 10pt; margin-bottom: 2mm; }
+
+  /* ---------- severity / status ---------- */
+  .sev { display: inline-block; padding: .4mm 2mm; border-radius: 1mm; font-size: 8pt; font-weight: 650; white-space: nowrap; border: 1px solid; }
+  .sev-Critical { color: #b42318; background: #fef3f2; border-color: #fda29b; }
+  .sev-High     { color: #c4320a; background: #fff6ed; border-color: #f9a17a; }
+  .sev-Medium   { color: #b54708; background: #fffaeb; border-color: #fec84b; }
+  .sev-Low      { color: #175cd3; background: #eff8ff; border-color: #84caff; }
+  .sev-Info     { color: #475467; background: #f9fafb; border-color: #d0d5dd; }
+  .st { display: inline-block; padding: .4mm 2mm; border-radius: 5mm; font-size: 8pt; font-weight: 650; white-space: nowrap; }
+  .st-closed { color: var(--ok); background: var(--ok-soft); }
+  .st-closed::before { content: "✓ "; }
+  .st-open { color: var(--bad); background: var(--bad-soft); }
+  .st-accepted, .st-fp { color: #475467; background: #f2f4f7; }
+
+  /* ---------- findings ---------- */
+  .group-head { display: flex; align-items: center; gap: 4mm; margin: 2mm 0 3mm; break-after: avoid; }
+  .group-head img { height: 9mm; max-width: 32mm; object-fit: contain; }
+  .group-head h3 { margin: 0; }
+  .group-head .cnt { margin-left: auto; font-size: 9pt; color: var(--muted); text-align: right; }
+  .chips { display: flex; gap: 2mm; flex-wrap: wrap; margin-bottom: 3mm; }
+  .group + .group { margin-top: 9mm; }
+  td.ttl { word-break: break-word; }
+  td.ttl .t { font-weight: 600; color: var(--ink); }
+  td.ttl .w { font-size: 8.5pt; color: var(--muted); font-family: "JetBrains Mono", "DejaVu Sans Mono", Consolas, monospace; word-break: break-all; margin-top: .5mm; }
+  .hist { margin-top: 1mm; font-size: 8pt; color: var(--muted); }
+  .hist span { white-space: nowrap; display: inline; }
+  table.flist { table-layout: fixed; }
+  .group-head, .chips { break-after: avoid; }
+  .hist span + span::before { content: " → "; color: #98a2b3; }
+  .hist .found { color: #b54708; } .hist .reopened { color: var(--bad); } .hist .closed { color: var(--ok); }
+  .fnote { margin-top: 1mm; font-size: 8.5pt; background: var(--soft); border-radius: 1.5mm; padding: 1.2mm 2mm; }
+  .empty { padding: 6mm; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 3mm; }
+</style>
+</head>
+<body>
+
+<header class="run-head">
+  {% if dd_logo %}<img src="{{ dd_logo }}" alt="DefectDojo">{% endif %}
+  <span class="t">Анализ исходного кода · <b>{{ product.name }}</b></span>
+</header>
+
+<table class="layout"><thead><tr><td><div class="sp-top"></div></td></tr></thead>
+<tfoot><tr><td><div class="sp-bot"></div></td></tr></tfoot>
+<tbody><tr><td>
+<main>
+<!-- ======================================================== 1. COVER -->
+<section class="page cover">
+  <div class="kicker">Отчёт по безопасности</div>
+  <h1>Анализ исходного кода проекта<span class="proj">«{{ product.name }}»</span></h1>
+  <p class="sub">Результаты автоматизированной проверки исходного кода, зависимостей и Docker-образа
+     с историей выявленных и устранённых проблем.</p>
+  <dl class="facts">
+    <div><dt>Проект</dt><dd>{{ product.name }}</dd></div>
+    <div><dt>Дата формирования</dt><dd>{{ R.now|date:"d.m.Y" }}</dd></div>
+    <div><dt>Период проверок</dt><dd>{% if R.first_scan %}{{ R.first_scan|date:"d.m.Y" }} — {{ R.last_scan|date:"d.m.Y" }}{% else %}—{% endif %}</dd></div>
+    <div><dt>Открытых находок</dt><dd>{{ R.open }} из {{ R.total }}</dd></div>
+    <div><dt>Подготовил</dt><dd>{% if user.first_name or user.last_name %}{{ user.first_name }} {{ user.last_name }}{% else %}{{ user.username }}{% endif %}</dd></div>
+    <div><dt>Запусков проверки</dt><dd>{{ R.runs|length }}</dd></div>
+  </dl>
+  <div class="tools">
+    <div class="lbl">Использованные инструменты</div>
+    <div class="logos">
+      {% for t in R.tools %}{% seccheck_logo t.logo as lg %}
+      <div class="logo-tile">{% if lg %}<img src="{{ lg }}" alt="{{ t.name }}">{% endif %}<span>{{ t.name }}</span></div>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+
+<!-- ======================================================== 2. PREFACE -->
+<section class="page break">
+  <h2><span class="num">01</span>Предисловие</h2>
+  <p class="lead">Настоящий отчёт содержит результаты автоматизированного анализа исходного кода проекта
+     «{{ product.name }}», его зависимостей и Docker-образа. Проверка выполнялась набором инструментов
+     с открытым исходным кодом; результаты собраны и сведены в системе учёта уязвимостей DefectDojo.</p>
+
+  <div class="note">
+    <b>Важно.</b> Все использованные инструменты являются бесплатными решениями с открытым исходным кодом.
+    Автоматизированная проверка снижает риски, но <b>не даёт стопроцентной гарантии защищённости</b>.
+  </div>
+
+  <h3>Ограничения проверки</h3>
+  <ul class="limits">
+    <li>Инструменты находят только известные им типы проблем: ошибки бизнес-логики, прав доступа и архитектуры, как правило, не выявляются.</li>
+    <li>Возможны ложные срабатывания, а также пропуск реальных проблем (ложноотрицательные результаты).</li>
+    <li>База известных уязвимостей (CVE) постоянно пополняется: проект, «чистый» сегодня, может оказаться уязвимым завтра без изменений в коде.</li>
+    <li>Проверяются исходный код и образ приложения. Настройки серверов, сети, СУБД и внешних сервисов в объём проверки не входят.</li>
+    <li>Результаты отражают состояние проекта на дату последнего запуска проверки.</li>
+  </ul>
+  <p>Статус <b>«Устранено»</b> означает, что после исправлений повторная проверка тем же инструментом
+     больше не обнаружила проблему, и DefectDojo закрыл её автоматически. Уровень критичности
+     присваивает сам инструмент: у SonarQube он отражает серьёзность дефекта кода и не всегда означает уязвимость.</p>
+  {% if include_disclaimer and disclaimer %}<p class="muted">{{ disclaimer|linebreaksbr }}</p>{% endif %}
+
+  <h3>Использованные инструменты</h3>
+  {% for t in R.tools %}{% seccheck_logo t.logo as lg %}
+  <div class="tool-row">
+    <div class="lg">{% if lg %}<img src="{{ lg }}" alt="{{ t.name }}">{% endif %}</div>
+    <div>
+      <div class="nm">{{ t.name }}{% if t.version %} {{ t.version }}{% elif t.logo == "defectdojo" %} {{ R.dojo_version }}{% endif %}</div>
+      <div>{{ t.purpose }}</div>
+      <div class="tags">{{ t.vendor }} · лицензия {{ t.license }} · бесплатно, открытый исходный код</div>
+    </div>
+  </div>
+  {% endfor %}
+</section>
+
+<!-- ======================================================== 3. ABOUT -->
+<section class="page break">
+  <h2><span class="num">02</span>О проекте</h2>
+  <dl class="meta" style="margin-bottom:6mm">
+    <dt>Название</dt><dd><b>{{ product.name }}</b></dd>
+    {% if product.prod_type %}<dt>Категория</dt><dd>{{ product.prod_type }}</dd>{% endif %}
+    {% for name, value in R.meta %}{% if name == "Docker image" %}<dt>Docker-образ</dt><dd>{{ value }}</dd>{% elif name == "OS (image)" %}<dt>ОС образа</dt><dd>{{ value }}</dd>{% endif %}{% endfor %}
+  </dl>
+
+  <h3>Технологический стек</h3>
+  {% if R.stack %}
+  <table>
+    <thead><tr><th>Компонент</th><th>Версия</th><th>Поддержка до</th></tr></thead>
+    <tbody>
+    {% for t in R.stack %}{% with v=t.version|seccheck_split_version %}
+      <tr><td><b>{{ t.name }}</b></td><td>{{ v|seccheck_index:0|default:"—" }}</td><td>{{ v|seccheck_index:1|default:"—" }}</td></tr>
+    {% endwith %}{% endfor %}
+    </tbody>
+  </table>
+  {% else %}<div class="empty">Стек не определён: запустите проверку стека (seccheck).</div>{% endif %}
+
+  {% if R.meta %}
+  <h3>Окружение</h3>
+  <dl class="meta">
+    {% for name, value in R.meta %}{% if name != "Docker image" and name != "OS (image)" %}
+    <dt>{% if name == "Stack checked" %}Стек проверен{% elif name == "PHP requirement" %}Требование к PHP{% elif name == "Nix dev shell" %}Среда разработки (Nix){% elif name == "Drivers" %}Драйверы Laravel{% elif name == "PHP extensions (image)" %}Расширения PHP в образе{% else %}{{ name }}{% endif %}</dt>
+    <dd>{{ value }}</dd>
+    {% endif %}{% endfor %}
+  </dl>
+  {% endif %}
+</section>
+
+<!-- ======================================================== 4. SUMMARY -->
+<section class="page break">
+  <h2><span class="num">03</span>Итоги проверки</h2>
+  {% if R.open == 0 %}
+  <div class="verdict ok"><div class="ic">✓</div><div>
+    <div class="tt">Открытых находок нет</div>
+    <div>Все {{ R.total }} выявленных за период проблем устранены и не обнаруживаются при повторной проверке{% if R.last_scan %} ({{ R.last_scan|date:"d.m.Y H:i" }}){% endif %}.</div>
+  </div></div>
+  {% else %}
+  <div class="verdict bad"><div class="ic">!</div><div>
+    <div class="tt">Открытых находок: {{ R.open }}</div>
+    <div>Из {{ R.total }} выявленных проблем устранено {{ R.closed }}. Перечень открытых находок — в разделе 04.</div>
+  </div></div>
+  {% endif %}
+
+  <div class="kpis">
+    <div class="kpi"><div class="v">{{ R.total }}</div><div class="l">выявлено за период</div></div>
+    <div class="kpi ok"><div class="v">{{ R.closed }}</div><div class="l">устранено</div></div>
+    <div class="kpi {% if R.open %}bad{% else %}ok{% endif %}"><div class="v">{{ R.open }}</div><div class="l">открыто сейчас</div></div>
+    <div class="kpi"><div class="v">{{ R.runs|length }}</div><div class="l">запусков проверки</div></div>
+  </div>
+
+  <h3>Находки по инструментам и уровню критичности</h3>
+  <table>
+    <thead><tr><th>Направление проверки</th>{% for code, ru, n in R.by_sev %}<th class="n">{{ ru }}</th>{% endfor %}<th class="n">Всего</th><th class="n">Открыто</th></tr></thead>
+    <tbody>
+    {% for g in R.groups %}
+      <tr><td><b>{{ g.section }}</b> <span class="muted">({{ g.tool }})</span></td>
+        {% for code, ru, n in g.sev_list %}<td class="n {% if not n %}zero{% endif %}">{{ n }}</td>{% endfor %}
+        <td class="n"><b>{{ g.total }}</b></td><td class="n {% if not g.open %}zero{% endif %}">{{ g.open }}</td></tr>
+    {% empty %}<tr><td colspan="8" class="muted">Находок нет.</td></tr>
+    {% endfor %}
+      <tr class="total"><td>Итого</td>{% for code, ru, n in R.by_sev %}<td class="n">{{ n }}</td>{% endfor %}<td class="n">{{ R.total }}</td><td class="n">{{ R.open }}</td></tr>
+    </tbody>
+  </table>
+
+  {% if R.runs %}
+  <div class="keep"><h3>Динамика: открытые находки после каждого запуска</h3>
+  <div class="card">{{ R.chart }}</div></div>
+
+  <h3>Журнал проверок</h3>
+  <table>
+    <thead><tr><th class="n">№</th><th>Дата и время</th><th>Инструменты</th><th class="n">Выявлено</th><th class="n">Устранено</th><th class="n">Повторно</th><th class="n">Открыто после</th></tr></thead>
+    <tbody>
+    {% for r in R.runs %}
+      <tr><td class="n muted">{{ forloop.counter }}</td><td style="white-space:nowrap">{{ r.start|date:"d.m.Y H:i" }}</td><td>{{ r.tools|join:", " }}</td>
+        <td class="n {% if not r.new %}zero{% endif %}">{{ r.new }}</td>
+        <td class="n {% if not r.closed %}zero{% endif %}">{{ r.closed }}</td>
+        <td class="n {% if not r.reopened %}zero{% endif %}">{{ r.reopened }}</td>
+        <td class="n"><b>{{ r.open_after }}</b></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+
+<!-- ======================================================== 5. FINDINGS -->
+<section class="page break">
+  <h2><span class="num">04</span>Перечень находок</h2>
+  <p class="muted">Для каждой находки указаны место в коде или пакет, даты обнаружения и устранения и история изменения статуса по запускам проверки.</p>
+  {% for g in R.groups %}{% seccheck_logo g.logo as lg %}
+  <div class="group">
+    <div class="group-head">
+      {% if lg %}<img src="{{ lg }}" alt="{{ g.tool }}">{% endif %}
+      <h3>{{ g.section }}</h3>
+      <div class="cnt">всего: {{ g.total }}<br>открыто: {{ g.open }}</div>
+    </div>
+    {% if not g.total %}<div class="empty">Проверка выполнена, угроз не обнаружено.</div>{% else %}
+    <div class="chips">{% for code, ru, n in g.sev_list %}{% if n %}<span class="sev sev-{{ code }}">{{ ru }}: {{ n }}</span>{% endif %}{% endfor %}</div>
+    <table class="flist">
+      <colgroup><col style="width:8mm"><col style="width:27mm"><col><col style="width:19mm"><col style="width:19mm"><col style="width:24mm"></colgroup>
+      <thead><tr><th class="n">№</th><th>Уровень</th><th>Находка</th><th>Выявлена</th><th>Устранена</th><th>Статус</th></tr></thead>
+      <tbody>
+      {% for it in g.items %}
+        <tr>
+          <td class="n muted">{{ forloop.counter }}</td>
+          <td><span class="sev sev-{{ it.f.severity }}">{{ it.sev_ru }}</span></td>
+          <td class="ttl">
+            <div class="t">{{ it.f.title }}</div>
+            {% if it.where %}<div class="w">{{ it.where }}</div>{% endif %}
+            {% if it.history %}<div class="hist">{% for h in it.history %}<span class="{{ h.cls }}">{{ h.when|date:"d.m H:i" }} {{ h.text }}</span>{% endfor %}</div>{% endif %}
+            {% if include_finding_notes %}{% for n in it.f.notes.all %}{% if not n.private %}{% if "re-upload" not in n.entry %}<div class="fnote"><b>{{ n.author.get_full_name|default:n.author.username }}, {{ n.date|date:"d.m.Y" }}:</b> {{ n.entry }}</div>{% endif %}{% endif %}{% endfor %}{% endif %}
+          </td>
+          <td style="white-space:nowrap">{{ it.found|date:"d.m.Y" }}</td>
+          <td style="white-space:nowrap">{% if it.closed %}{{ it.closed|date:"d.m.Y" }}{% else %}—{% endif %}</td>
+          <td><span class="st st-{{ it.status_cls }}">{{ it.status }}</span></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>{% endif %}
+  </div>
+  {% empty %}
+  <div class="empty">По выбранным фильтрам находок нет.</div>
+  {% endfor %}
+</section>
+</main>
+</td></tr></tbody></table>
+
+<footer class="run-foot">
+  {% if dd_symbol %}<img src="{{ dd_symbol }}" alt="">{% endif %}
+  <span>Сформировано в DefectDojo {{ R.dojo_version }} · {{ R.now|date:"d.m.Y H:i" }}</span>
+  <span class="conf">Конфиденциально</span>
+</footer>
+</body>
+</html>

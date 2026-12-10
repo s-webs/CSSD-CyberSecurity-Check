@@ -3,7 +3,7 @@
 # ClamAV + Semgrep + SonarQube + Trivy, results are collected in DefectDojo.
 #
 #   seccheck [options] [folder]  check a folder (default: current dir) with all scanners
-#     --only stack,av,semgrep,sonar,trivy  run only the selected steps
+#     --only stack,av,semgrep,sonar,trivy,images  run only the selected steps
 #     --quick                    ClamAV skips node_modules, vendor, .git, .cache, .direnv
 #     --no-dojo                  do not upload results to DefectDojo
 #   seccheck stack [folder]      only the technology stack: versions, support dates, updates (also the first
@@ -13,6 +13,11 @@
 #                                the ones with an available fix, --all also lists unfixed ones. Results go
 #                                to the project's DefectDojo product (found by the image's compose label,
 #                                or --project NAME), otherwise to a product image_<name>
+#   seccheck report [--no-pdf] [--open] [project|folder]
+#                                report for management, laid out by DefectDojo (dd-report/ template): cover,
+#                                preface, project stack, summary, history of every finding. Without an argument
+#                                a list of projects is shown. Saved as HTML + PDF (PDF needs Chromium/Chrome,
+#                                or nix to fetch it) in the project's reports folder
 #   seccheck ui                  local web UI (http://seccheck.local (name: SECCHECK_UI_NAME) after one /etc/hosts line (127.0.0.2, port 80 via the ui-proxy container), or http://127.0.0.1:8765; port: SECCHECK_UI_PORT): pick project folders,
 #                                run the checks one after another (queue), progress bars, PDF reports.
 #                                Started by "seccheck up" in the background (log: ~/.local/share/seccheck/ui/ui.log)
@@ -22,6 +27,9 @@
 #   seccheck open [sonar|ui]     open DefectDojo (or SonarQube) in the browser
 #   seccheck creds               DefectDojo and SonarQube logins/passwords
 #
+# Production images (step "images"): taken from docker-compose.prod.yml (or SECCHECK_PROD_COMPOSE=file). Images the
+# project builds are built (tag <image>:seccheck-scan, removed afterwards) and scanned like "seccheck image";
+# database/cache images are pulled and scanned too. Results go to the project's DefectDojo product.
 # The project is mounted into the containers READ-ONLY; nothing in it is changed.
 # Reports: ~/.local/share/seccheck/reports/<project>/<date-time>/
 # Extra exclusions: a .seccheckignore file in the project root (one path/glob per line)
@@ -236,7 +244,7 @@ for r in d.get("Results") or []:
 
 # ---------- web UI (bin/ui.py): started with the stack, stopped with it ----------
 UI_PORT="${SECCHECK_UI_PORT:-8765}"; UI_URL="http://127.0.0.1:$UI_PORT"; UI_PID="$DATA_DIR/ui/ui.pid"
-ui_ok() { curl -fsS -o /dev/null --max-time 2 "$UI_URL/api/history" 2>/dev/null; }
+ui_ok() { curl -fsS -o /dev/null --max-time 2 "$UI_URL/api/state" 2>/dev/null; }
 # name of the UI: SECCHECK_UI_NAME in the environment or in .env, default seccheck.local
 UI_NAME="${SECCHECK_UI_NAME:-$(env_get SECCHECK_UI_NAME)}"; UI_NAME="${UI_NAME:-seccheck.local}"; export SECCHECK_UI_NAME="$UI_NAME"
 ui_name_hint() {   # the name needs one line in /etc/hosts (root); nothing else is touched
@@ -327,11 +335,73 @@ want=norm(sys.argv[1]); print(next((p["name"] for p in d["results"] if norm(p["n
     fi
     echo; echo "================ SUMMARY ================"; cat "$OUT/summary.txt"; echo; echo "reports: $OUT"
     [ "${line%% *}" = 0 ] && exit 0 || exit 1 ;;
-  -h|--help|help) sed -n '2,33p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  report)
+    shift; PDF=1; OPEN=0; ARG=""
+    while [ $# -gt 0 ]; do case "$1" in
+      --no-pdf) PDF=0 ;; --open) OPEN=1 ;; -*) die "unknown option $1 (seccheck --help)" ;; *) ARG="$1" ;;
+    esac; shift; done
+    ( dd_up ) >/dev/null 2>&1 || die "DefectDojo is not running (seccheck up)"
+    dd_init
+    products="$(dd GET "products/?limit=1000&ordering=name" | json 'print("\n".join("%s\t%s" % (p["id"], p["name"]) for p in d["results"]))')"
+    [ -n "$products" ] || die "DefectDojo has no projects yet: run seccheck on a project first"
+    if [ -z "$ARG" ]; then
+      echo "Projects in DefectDojo:"
+      i=0; while IFS=$'\t' read -r _ n; do i=$((i+1)); printf '  %2d) %s\n' "$i" "$n"; done <<< "$products"
+      read -rp "Number or name: " ARG
+      [[ "$ARG" =~ ^[0-9]+$ ]] && ARG="$(sed -n "${ARG}p" <<< "$products" | cut -f2)"
+      [ -n "$ARG" ] || die "nothing selected"
+    elif [ -d "$ARG" ]; then   # a folder: same project name as a check of that folder
+      t="$(abspath "$ARG")"; ARG="$(basename "$t")"
+      case "$ARG" in source_code|source|src|code|app|www|httpdocs|public_html|project|repo) ARG="$(basename "$(dirname "$t")")" ;; esac
+      ARG="${SECCHECK_NAME:-$ARG}"
+    fi
+    PID="$(awk -F'\t' -v n="$ARG" '$2==n {print $1; exit}' <<< "$products")"
+    [ -n "$PID" ] || PID="$(awk -F'\t' -v n="$ARG" 'index(tolower($2), tolower(n)) {print $1}' <<< "$products" | head -2 | paste -sd' ')"
+    case "$PID" in "") die "no project \"$ARG\" in DefectDojo (seccheck report without arguments lists them)" ;;
+                   *" "*) die "\"$ARG\" matches several projects, give the full name" ;; esac
+    NAME="$(awk -F'\t' -v i="$PID" '$1==i {print $2}' <<< "$products")"
+    KEY="$(printf %s "$NAME" | tr -c 'A-Za-z0-9._-' '_')"
+    OUT="$DATA_DIR/reports/$KEY/$(date +%Y%m%d-%H%M%S)"; mkdir -p "$OUT"
+    FILE="$OUT/$KEY-security-report-$(date +%Y%m%d)"
+    # the report is a page of the DefectDojo UI: log in as admin with a throw-away cookie jar
+    JAR="$(mktemp)"; trap 'rm -f "$JAR"' EXIT
+    csrf="$(curl -fsS -c "$JAR" -b "$JAR" "$DD_URL/login" | grep -o 'name="csrfmiddlewaretoken" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"$//')"
+    code="$(curl -sS -o /dev/null -w '%{http_code}' -c "$JAR" -b "$JAR" -e "$DD_URL/login" -X POST "$DD_URL/login" \
+            --data-urlencode "csrfmiddlewaretoken=$csrf" --data-urlencode username=admin \
+            --data-urlencode "password=$(env_get DD_ADMIN_PASSWORD)")"
+    [ "$code" = 302 ] || die "cannot log in to DefectDojo as admin (HTTP $code); was the password changed in the UI?"
+    info "DefectDojo: building the report for $NAME…"
+    # DefectDojo 3.x moved /product/<id>/report to /asset/<id>/report; the redirect drops the query, so resolve it first
+    url="$(curl -sSL -o /dev/null -w '%{url_effective}' -b "$JAR" "$DD_URL/product/$PID/report")"
+    curl -fsS -b "$JAR" -G "${url:-$DD_URL/product/$PID/report}" -o "$FILE.html" \
+      --data-urlencode report_type=HTML --data-urlencode include_finding_notes=1 --data-urlencode _generate= \
+      || die "DefectDojo did not return the report"
+    rm -f "$JAR"
+    grep -q 'id="id_report_type"' "$FILE.html" && ! grep -q '</section>' "$FILE.html" && die "DefectDojo returned the report form instead of the report"
+    grep -q 'seccheck-report' "$FILE.html" \
+      || info "note: this is DefectDojo's stock layout; the dd-report/ template is not mounted (seccheck down && seccheck up)"
+    if [ "$PDF" = 1 ]; then
+      chrome=""; for b in chromium chromium-browser google-chrome-stable google-chrome microsoft-edge-stable brave-browser brave; do
+        command -v "$b" >/dev/null && { chrome="$b"; break; }; done
+      prof="$(mktemp -d)"
+      pdf_cmd=(--headless --disable-gpu --no-pdf-header-footer --user-data-dir="$prof" --print-to-pdf="$FILE.pdf" "file://$FILE.html")
+      tried=1
+      if [ -n "$chrome" ]; then "$chrome" "${pdf_cmd[@]}" >/dev/null 2>&1
+      elif command -v nix >/dev/null; then
+        info "PDF: Chromium is not installed, running it through nix (downloaded once, ~200 MB)…"
+        nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#chromium -c chromium --no-sandbox "${pdf_cmd[@]}" >/dev/null 2>&1
+      else tried=0; info "PDF skipped: no Chromium/Chrome found. Open the HTML and print it to PDF (Ctrl+P)."; fi
+      rm -rf "$prof"
+      [ "$tried" = 1 ] && [ ! -s "$FILE.pdf" ] && info "PDF was not created; the HTML report is ready"
+    fi
+    echo; echo "report: $FILE.html"; [ -s "$FILE.pdf" ] && echo "        $FILE.pdf"
+    if [ "$OPEN" = 1 ]; then if [ -s "$FILE.pdf" ]; then open_url "$FILE.pdf"; else open_url "$FILE.html"; fi; fi
+    exit 0 ;;
+  -h|--help|help) awk 'NR>1 && !/^#/ {exit} NR>1 {sub(/^# ?/, ""); print}' "$SELF"; exit 0 ;;
 esac
 
 # ---------- scan arguments ----------
-ONLY="stack,av,semgrep,sonar,trivy"; QUICK=""; DOJO="${SECCHECK_DEFECTDOJO:-1}"
+ONLY="stack,av,semgrep,sonar,trivy,images"; QUICK=""; DOJO="${SECCHECK_DEFECTDOJO:-1}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --only)   ONLY="${2:-}"; shift 2 ;;
@@ -356,6 +426,16 @@ OUT="$DATA_DIR/reports/$KEY/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT"
 SUMMARY="$OUT/summary.txt"
 RC=0
+# progress for the UI (bin/ui.py), which also shows checks started in a terminal: $OUT/.status is rewritten at each step
+RUN_STARTED="$(date +%s)"
+run_status() {   # run_status <step 0-7> | run_status end <exit code>
+  { echo "pid=$$"; echo "target=$TARGET"; echo "only=$ONLY"; echo "dojo=$DOJO"; echo "started=$RUN_STARTED"
+    echo "ui=${SECCHECK_UI_JOB:-}"
+    if [ "$1" = end ]; then echo "state=finished"; echo "rc=$2"; echo "step="; else echo "state=running"; echo "step=$1"; fi
+  } > "$OUT/.status.tmp" 2>/dev/null && mv -f "$OUT/.status.tmp" "$OUT/.status"
+}
+run_status 0
+trap 'run_status end $?' EXIT
 DONE=()   # scanners whose results can be uploaded to DefectDojo
 
 extra=()
@@ -387,7 +467,7 @@ done
 
 # ---------- 0. technology stack ----------
 if want stack; then
-  echo; info "[1/6] Technology stack"
+  run_status 1; echo; info "[1/7] Technology stack"
   if python3 -I "$STACK_DIR/bin/stack.py" "$TARGET" "$NAME" "$OUT" 2> "$OUT/stack.log"; then
     line="$(json '
 c=d["components"]; eol=[r["component"] for r in c if r["status"]=="EOL"]; upd=[r["component"] for r in c if r["update_to"]]
@@ -402,7 +482,7 @@ fi
 
 # ---------- 1. ClamAV ----------
 if want av; then
-  echo; info "[2/6] ClamAV"
+  run_status 2; echo; info "[2/7] ClamAV"
   "$AVSCAN" $QUICK "$TARGET" 2>&1 | tee "$OUT/clamav.log"; rc=${PIPESTATUS[0]}
   case $rc in
     0) echo "ClamAV:   clean" >> "$SUMMARY"; DONE+=(av) ;;
@@ -413,7 +493,7 @@ fi
 
 # ---------- 2. Semgrep ----------
 if want semgrep; then
-  echo; info "[3/6] Semgrep ($SEMGREP_CONFIGS)"
+  run_status 3; echo; info "[3/7] Semgrep ($SEMGREP_CONFIGS)"
   cfg=(); for c in $SEMGREP_CONFIGS; do cfg+=(--config "$c"); done
   docker run --rm --name "$(cname semgrep)" --user "$(id -u):$(id -g)" -e HOME=/tmp -e SEMGREP_SEND_METRICS=off \
     -v "$TARGET":/src:ro -v "$OUT":/out -w /src "$SEMGREP_IMAGE" \
@@ -436,7 +516,7 @@ fi
 
 # ---------- 3. SonarQube ----------
 if want sonar; then
-  echo; info "[4/6] SonarQube"
+  run_status 4; echo; info "[4/7] SonarQube"
   sonar_up
   TOKEN="$(cat "$TOKEN_FILE")"
   docker volume inspect "$SCANNER_CACHE" >/dev/null 2>&1 || docker volume create "$SCANNER_CACHE" >/dev/null
@@ -469,7 +549,7 @@ fi
 
 # ---------- 4. Trivy: vulnerable dependencies, Dockerfile/compose misconfigurations ----------
 if want trivy; then
-  echo; info "[5/6] Trivy (dependencies and Docker configuration)"
+  run_status 5; echo; info "[5/7] Trivy (dependencies and Docker configuration)"
   ign=(); [ -f "$TARGET/.trivyignore" ] && ign=(--ignorefile /src/.trivyignore)
   trivy -v "$TARGET":/src:ro -v "$OUT":/out -- fs --scanners vuln,misconfig --include-dev-deps \
     --parallel "$THREADS" "${excl_trivy[@]}" ${ign[@]+"${ign[@]}"} --output /out/trivy.json /src \
@@ -485,9 +565,46 @@ if want trivy; then
   fi
 fi
 
-# ---------- 5. DefectDojo ----------
+# ---------- 5. Production Docker images: built from the project and scanned (Trivy) ----------
+# Images come from the production compose file (docker-compose.prod.yml, or SECCHECK_PROD_COMPOSE=file): images the
+# project builds are built here under a throw-away tag <image>:seccheck-scan (your own tags are not touched),
+# the others (database, cache) are pulled. Each one goes through "seccheck image", into the project's product.
+if want images; then
+  run_status 6; echo; info "[6/7] Production Docker images"
+  imgs="$(python3 -I "$STACK_DIR/bin/lib.py" prodimages "$TARGET" 2> "$OUT/images.log")"; irc=$?
+  if [ $irc -eq 3 ]; then
+    echo "  no production compose file (docker-compose.prod.yml), skipped"; echo "Images:   skipped, no production compose file" >> "$SUMMARY"
+  elif [ $irc -ne 0 ]; then
+    cat "$OUT/images.log"; echo "Images:   error, see images.log" >> "$SUMMARY"; RC=2
+  else
+    nodojo=(); [ "$DOJO" = 1 ] || nodojo=(--no-dojo)
+    while IFS=$'\t' read -r kind img ctx dockerfile tgt; do
+      [ -n "$kind" ] || continue
+      if [ "$kind" = build ]; then
+        [ -n "$img" ] || img="${NAME//[^a-z0-9._-]/-}-${tgt:-app}"
+        scan="${img%%:*}:seccheck-scan"
+        info "docker build $(basename "$dockerfile")${tgt:+ --target $tgt} → $scan"
+        if ! docker build -q -f "$dockerfile" ${tgt:+--target "$tgt"} -t "$scan" "$ctx" > "$OUT/build-${img%%:*}.log" 2>&1; then
+          tail -15 "$OUT/build-${img%%:*}.log"; echo "Image $img: build failed, see build-${img%%:*}.log" >> "$SUMMARY"; RC=2; continue
+        fi
+      else
+        scan="$img"
+      fi
+      res="$("$SELF" image --project "$NAME" ${nodojo[@]+"${nodojo[@]}"} "$scan" 2>&1)"; echo "$res" | grep -E '^  (CRITICAL|HIGH) '
+      line="$(echo "$res" | grep -m1 '^Trivy:')"
+      if [ -z "$line" ]; then echo "$res" | tail -5; echo "Image $img: scan failed" >> "$SUMMARY"; RC=2
+      else
+        echo "Image $img: ${line#Trivy:}" | sed 's/  */ /g' >> "$SUMMARY"; echo "  $img: ${line#Trivy:    }" | cut -c1-200
+        n="$(echo "$line" | sed -E 's/^Trivy: +([0-9]+) .*/\1/')"; [ "${n:-0}" -gt 0 ] && [ $RC -eq 0 ] && RC=1
+      fi
+      [ "$kind" = build ] && docker rmi "$scan" >/dev/null 2>&1
+    done <<< "$imgs"
+  fi
+fi
+
+# ---------- 6. DefectDojo ----------
 if [ "$DOJO" = 1 ] && [ ${#DONE[@]} -gt 0 ]; then
-  echo; info "[6/6] DefectDojo: uploading results"
+  run_status 7; echo; info "[7/7] DefectDojo: uploading results"
   if ( dd_up ) >/dev/null 2>&1; then
     PID="$(dd_product)"
     for t in "${DONE[@]}"; do

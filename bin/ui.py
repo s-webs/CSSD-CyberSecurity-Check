@@ -7,6 +7,8 @@ State: ~/.local/share/seccheck/ui/{queue.json,logs/<id>.log}
 """
 import json, os, re, signal, subprocess, sys, threading, time, uuid
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -29,14 +31,16 @@ LABELS = {"stack": "Technology stack", "av": "ClamAV", "semgrep": "Semgrep", "so
 ALL_STEPS = ["stack", "av", "semgrep", "sonar", "trivy", "images"]
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 STEP_RE = re.compile(r"^>> \[(\d)/7\]")
-PROJECT_MARKS = (".git", "composer.json", "package.json", "pyproject.toml", "requirements.txt", "go.mod",
-                 "pom.xml", "Gemfile", "Dockerfile", "docker-compose.yml", "compose.yaml", "source_code")
 
 DD_URL = os.environ.get("SECCHECK_DD_URL", "http://127.0.0.1:8081")
+DD_PUBLIC_URL = os.environ.get("SECCHECK_DD_PUBLIC_URL", DD_URL)   # address of DefectDojo for the browser
 DD_TOKEN = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "seccheck" / "defectdojo.token"
 SEVS = ("Critical", "High", "Medium", "Low", "Info")
-_sev_cache = {"t": 0, "data": {}}
+_sev_cache = {"t": 0, "data": None, "busy": False}
+building: set = set()   # projects whose PDF is being made right now
+failed: set = set()
 
+pick_lock = threading.Lock()
 lock = threading.RLock()
 jobs: list[dict] = []
 procs: dict[str, subprocess.Popen] = {}
@@ -83,13 +87,13 @@ def run_job(j):
     logf = LOGS / (j["id"] + ".log")
     only = ",".join(s for s in ALL_STEPS if s in j["only"])
     cmd = [str(SECCHECK), "--only", only] + (["--quick"] if j["quick"] else []) + [j["path"]]
-    env = dict(os.environ, TERM="dumb", NO_COLOR="1")
+    env = dict(os.environ, TERM="dumb", NO_COLOR="1", SECCHECK_UI_JOB=j["id"])
     j["rc"] = None
     out_dir = None
     with open(logf, "w", errors="replace") as log:
-        def run(args):
+        def run(args, penv=env):
             p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                 text=True, errors="replace", env=env, start_new_session=True)
+                                 text=True, errors="replace", env=penv, start_new_session=True)
             with lock:
                 procs[j["id"]] = p
             for raw in p.stdout:
@@ -122,7 +126,7 @@ def run_job(j):
             with lock:
                 j["status"] = "report"; j["step"] = "report"; save()
             log.write("\n$ seccheck report\n")
-            for line in run([str(SECCHECK), "report", j["path"]]):
+            for line in run([str(SECCHECK), "report", j["path"]], dict(env, SECCHECK_UI_JOB="")):
                 s = line.strip()
                 if s.startswith("report:") or s.endswith(".pdf"):
                     p = s.split("report:")[-1].strip()
@@ -140,6 +144,7 @@ def run_job(j):
 
 
 def finish(j, status, rc, note=None):
+    _sev_cache["t"] = 0
     with lock:
         j["status"] = status; j["rc"] = rc; j["finished"] = time.time(); j["step"] = None if status != "done" else "done"
         if note:
@@ -189,6 +194,66 @@ def public(j):
     return d
 
 
+def read_status(f):
+    d = {}
+    try:
+        for line in f.read_text(errors="replace").splitlines():
+            k, _, v = line.partition("="); d[k] = v
+    except OSError:
+        pass
+    return d
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return b"seccheck" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except (OSError, ValueError):
+        return False
+
+
+def external_files():
+    """(id, status file) of every check that was not started from this UI (a terminal `seccheck`), kept for 24 h."""
+    for f in REPORTS.glob("*/*/.status"):
+        st = read_status(f)
+        if st.get("ui") or "pid" not in st:
+            continue
+        running = st.get("state") == "running"
+        if not running and time.time() - f.stat().st_mtime > 86400:
+            continue
+        yield "ext-%s-%s" % (f.parts[-3], f.parts[-2]), f, st, running
+
+
+def external_runs():
+    res = []
+    for jid, f, st, running in external_files():
+        alive = running and pid_alive(int(st["pid"]))
+        only = [x for x in (st.get("only") or "").split(",") if x in ALL_STEPS]
+        steps = only + (["dojo"] if st.get("dojo") == "1" else [])
+        step = STEPS.get(int(st["step"])) if (st.get("step") or "").isdigit() else None
+        note = None
+        if running and alive:
+            status = "running"
+        elif running:
+            status, note = "error", "прервано: процесс seccheck завершился"
+        else:
+            status = "done" if (st.get("rc") or "2") in ("0", "1") else "error"
+        pct = 100 if status == "done" else (2 if step not in steps else round(100 * steps.index(step) / len(steps)))
+        started = float(st.get("started") or 0)
+        summary = None
+        if status != "running":
+            try:
+                summary = (f.parent / "summary.txt").read_text(errors="replace")
+            except OSError:
+                pass
+        res.append({"id": jid, "external": True, "path": st.get("target"), "name": project_name(Path(st.get("target", "?"))),
+                    "quick": False, "only": only, "status": status, "step": step, "added": started, "started": started,
+                    "finished": None if status == "running" else f.stat().st_mtime, "rc": int(st["rc"]) if (st.get("rc") or "").isdigit() else None,
+                    "note": note, "summary": summary, "progress": pct, "label": LABELS.get(step, ""),
+                    "steps": [{"id": x, "label": LABELS[x]} for x in steps], "out": str(f.parent)})
+    return res
+
+
 def tail(job_id, n=200):
     try:
         return "\n".join((LOGS / (job_id + ".log")).read_text(errors="replace").splitlines()[-n:])
@@ -202,58 +267,170 @@ def dd_get(path):
         return json.load(r)
 
 
-def severities():
-    """Active findings per severity for every DefectDojo product: {report folder name: {severity: count}}.
-    Same numbers as in the DefectDojo report; empty if DefectDojo is not reachable. Cached for 30 s."""
-    if time.time() - _sev_cache["t"] < 30:
-        return _sev_cache["data"]
-    data = {}
+def _dd_project(p):
+    pid = p["id"]
+    sev = {sv: dd_get(f"findings/?limit=1&active=true&duplicate=false&false_p=false&out_of_scope=false"
+                      f"&severity={sv}&test__engagement__product={pid}")["count"] for sv in SEVS}
+    stamps = [datetime.fromisoformat(t["updated"]).timestamp()   # tests have no product filter: go via engagements
+              for e in dd_get(f"engagements/?limit=100&product={pid}")["results"]
+              for t in dd_get(f"tests/?limit=100&engagement={e['id']}")["results"]]
+    return {"name": p["name"], "id": pid, "sev": sev, "last": max(stamps) if stamps else None}
+
+
+def _dd_refresh():
     try:
-        for p in dd_get("products/?limit=1000")["results"]:
-            key = re.sub(r"[^A-Za-z0-9._-]", "_", p["name"])   # same as the report folder name in seccheck
-            data[key] = {sv: dd_get(f"findings/?limit=1&active=true&duplicate=false&false_p=false&out_of_scope=false"
-                                    f"&severity={sv}&test__engagement__product={p['id']}")["count"] for sv in SEVS}
+        with ThreadPoolExecutor(8) as ex:   # about 7 requests per project: in parallel
+            data = list(ex.map(_dd_project, dd_get("products/?limit=1000")["results"]))
     except (OSError, ValueError, KeyError):
-        data = {}
-    _sev_cache.update(t=time.time(), data=data)
-    return data
+        data = None
+    with lock:
+        _sev_cache.update(t=time.time(), data=data, busy=False)
 
 
-def history():
-    """One entry per project: its latest PDF report, also from checks run in the terminal."""
-    res = []
-    for pdir in REPORTS.glob("*"):
-        if not pdir.is_dir():
-            continue
+def dd_projects():
+    """Projects (products) of DefectDojo: name, id, active findings per severity, date of the last scan.
+    Same numbers as in the DefectDojo report. None if DefectDojo is not reachable.
+    Never makes the page wait for DefectDojo after the first load: old data is returned while a refresh runs."""
+    with lock:
+        first = _sev_cache["data"] is None and _sev_cache["t"] == 0
+        stale = time.time() - _sev_cache["t"] >= 20
+        start = stale and not _sev_cache["busy"]
+        if start:
+            _sev_cache["busy"] = True
+    if start and first:
+        _dd_refresh()           # nothing to show yet: wait once
+    elif start:
+        threading.Thread(target=_dd_refresh, daemon=True).start()
+    return _sev_cache["data"]
+
+
+def report_key(name):   # report folder name: same as in seccheck
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+
+
+def latest_pdf(key):
+    pdir = REPORTS / key
+    if pdir.is_dir():
         for run in sorted((r for r in pdir.iterdir() if r.is_dir()), key=lambda r: r.name, reverse=True):
             pdf = next(iter(sorted(run.glob("*security-report*.pdf"))), None)
             if pdf:
-                res.append({"project": pdir.name, "run": run.name, "pdf": str(pdf), "mtime": pdf.stat().st_mtime})
-                break
-    sev = severities()
-    for r in res:
-        r["sev"] = sev.get(r["project"])
-    return sorted(res, key=lambda r: r["mtime"], reverse=True)
+                return pdf
+    return None
 
 
-def listdir(path: str):
-    p = Path(path or ROOT).expanduser().resolve()
-    if not inside(p, ROOT) or not p.is_dir():
-        raise ValueError("folder is outside of " + str(ROOT))
-    items = []
-    try:
-        entries = sorted(p.iterdir(), key=lambda e: e.name.lower())
-    except OSError as e:
-        raise ValueError(str(e))
-    for e in entries:
-        if e.name.startswith(".") or not e.is_dir():
-            continue
+def project_path(key):
+    """Folder of the project, taken from the newest check of it (first line of its summary.txt)."""
+    pdir = REPORTS / key
+    if pdir.is_dir():
+        for run in sorted((r for r in pdir.iterdir() if r.is_dir()), key=lambda r: r.name, reverse=True):
+            try:
+                first = (run / "summary.txt").read_text(errors="replace").splitlines()[0]
+            except (OSError, IndexError):
+                continue
+            if first.startswith("seccheck: ") and Path(first[10:]).is_dir():
+                return first[10:].strip()
+    return None
+
+
+def projects():
+    """Scanned projects from DefectDojo, newest scan first: findings by severity, last scan, PDF, folder, running job."""
+    dd = dd_projects()
+    if dd is None:
+        if _sev_cache["t"] == 0:   # the first load from DefectDojo is still running
+            return {"loading": True, "items": []}
+        return {"error": "DefectDojo is not reachable (seccheck up)", "items": []}
+    res = []
+    with lock:
+        act = [dict(public(j)) for j in jobs if j["status"] in ("queued", "running", "report", "cancelling")]
+    act += [e for e in external_runs() if e["status"] == "running"]
+    active = {j["path"]: j for j in act}
+    for p in dd:
+        if not p["last"]:
+            continue   # a product without any scan yet
+        key = report_key(p["name"])
+        pdf = latest_pdf(key); path = project_path(key)
+        mt = pdf.stat().st_mtime if pdf else None
+        j = active.get(path) if path else None
+        res.append({"project": p["name"], "id": p["id"], "sev": p["sev"], "last": p["last"], "path": path,
+                    "pdf": str(pdf) if pdf else None, "stale": bool(pdf and mt < p["last"]),
+                    "building": p["name"] in building, "failed": p["name"] in failed,
+                    "job": {"status": j["status"], "progress": j["progress"], "label": j.get("label", ""),
+                            "external": bool(j.get("external"))} if j else None})
+    known = {r["path"] for r in res if r["path"]} | {r["project"] for r in res}
+    for j in act:   # a project that is being checked for the first time is not in DefectDojo yet
+        if j["path"] not in known and j["name"] not in known:
+            known.add(j["path"])
+            res.append({"project": j["name"], "id": None, "sev": None, "last": None, "path": j["path"], "pdf": None, "stale": False,
+                        "building": False, "failed": False, "job": {"status": j["status"], "progress": j["progress"],
+                        "label": j.get("label", ""), "external": bool(j.get("external"))}})
+    return {"items": sorted(res, key=lambda r: (r["job"] is None, -(r["last"] or 0))), "dd": DD_PUBLIC_URL}
+
+
+def rescan(name):
+    """Queue the project again, with the options of its last check from the UI (all steps by default)."""
+    p = next((x for x in projects()["items"] if x["project"] == name), None)
+    if not p or not p["path"]:
+        return {"error": "folder of the project is unknown (it was not checked from this machine)"}
+    with lock:
+        last = next((j for j in reversed(jobs) if j["path"] == p["path"]), None)
+    added, skipped = enqueue([p["path"]], last["quick"] if last else False, last["only"] if last else None)
+    return {"added": added, "skipped": skipped}
+
+
+_logo = {}
+
+
+def dd_logo():
+    if "svg" not in _logo:
         try:
-            mark = any((e / m).exists() for m in PROJECT_MARKS)
+            with urllib.request.urlopen(DD_URL + "/static/dojo/img/symbol.svg", timeout=3) as r:
+                _logo["svg"] = r.read()
         except OSError:
-            mark = False
-        items.append({"name": e.name, "path": str(e), "project": mark})
-    return {"path": str(p), "parent": str(p.parent) if p != ROOT else None, "root": str(ROOT), "dirs": items}
+            return None
+    return _logo["svg"]
+
+
+def build_report(name):
+    """seccheck report <project> in the background (the PDF is laid out from DefectDojo's data)."""
+    with lock:
+        if name in building or name not in [p["name"] for p in (dd_projects() or [])]:
+            return False
+        building.add(name); failed.discard(name)
+
+    def run():
+        try:
+            r = subprocess.run([str(SECCHECK), "report", name], capture_output=True, text=True, timeout=1800,
+                               stdin=subprocess.DEVNULL, env=dict(os.environ, TERM="dumb", NO_COLOR="1"))
+            ok = r.returncode == 0 and latest_pdf(report_key(name)) is not None
+        except subprocess.TimeoutExpired:
+            ok = False
+        with lock:
+            building.discard(name)
+            if not ok:
+                failed.add(name)
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+def pick(start):
+    """Open the desktop's own folder dialog (bin/pickdir.py) and return the chosen folders inside ROOT."""
+    if not pick_lock.acquire(blocking=False):
+        return {"error": "the dialog is already open"}
+    try:
+        start = start if start and inside(Path(start), ROOT) else str(ROOT)
+        r = subprocess.run([sys.executable, "-I", str(HERE / "pickdir.py"), start], capture_output=True, text=True, timeout=1000)
+    except subprocess.TimeoutExpired:
+        return {"paths": []}
+    finally:
+        pick_lock.release()
+    if r.returncode == 4:
+        return {"paths": []}   # cancelled
+    if r.returncode != 0:
+        return {"error": "no folder dialog available (needs xdg-desktop-portal with python-gobject, kdialog or zenity)"}
+    paths, skipped = [], []
+    for raw in json.loads(r.stdout):
+        (paths if inside(Path(raw), ROOT) else skipped).append(raw)
+    return {"paths": paths, "skipped": skipped, "root": str(ROOT)}
 
 
 def enqueue(paths, quick, only):
@@ -295,6 +472,11 @@ def cancel(job_id):
 
 
 def remove(job_id):
+    if job_id.startswith("ext-"):
+        for jid, f, _st, running in external_files():
+            if jid == job_id and not running:
+                f.unlink(missing_ok=True); return True
+        return False
     with lock:
         j = next((x for x in jobs if x["id"] == job_id), None)
         if j and j["status"] in ("done", "error", "cancelled"):
@@ -334,16 +516,15 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, PAGE, "text/html; charset=utf-8")
         if u.path == "/api/state":
             with lock:
-                return self._json({"jobs": [public(j) for j in jobs], "root": str(ROOT)})
-        if u.path == "/api/ls":
-            try:
-                return self._json(listdir((q.get("path") or [""])[0]))
-            except ValueError as e:
-                return self._json({"error": str(e)}, 400)
+                mine = [public(j) for j in jobs]
+            return self._json({"jobs": mine + external_runs(), "root": str(ROOT)})
         if u.path == "/api/log":
             return self._json({"log": tail((q.get("id") or [""])[0])})
-        if u.path == "/api/history":
-            return self._json(history())
+        if u.path == "/api/projects":
+            return self._json(projects())
+        if u.path == "/dd-logo.svg":
+            svg = dd_logo()
+            return self._send(200 if svg else 404, svg or b"", "image/svg+xml")
         if u.path == "/file":
             f = Path((q.get("path") or [""])[0]).resolve()
             if not inside(f, REPORTS) or not f.is_file() or f.suffix not in (".pdf", ".html", ".txt", ".md"):
@@ -372,6 +553,12 @@ class H(BaseHTTPRequestHandler):
                 return self._json({"error": "paths must be a list"}, 400)
             added, skipped = enqueue(paths, body.get("quick"), body.get("only"))
             return self._json({"added": added, "skipped": skipped})
+        if path == "/api/rescan":
+            return self._json(rescan(str(body.get("project") or "")))
+        if path == "/api/report":
+            return self._json({"ok": build_report(str(body.get("project") or ""))})
+        if path == "/api/pick":
+            return self._json(pick(str(body.get("path") or "")))
         if path == "/api/cancel":
             return self._json({"ok": cancel(str(body.get("id")))})
         if path == "/api/remove":
@@ -379,6 +566,9 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/clear":
             with lock:
                 jobs[:] = [j for j in jobs if j["status"] not in ("done", "error", "cancelled")]; save()
+            for _jid, f, _st, running in list(external_files()):
+                if not running or not pid_alive(int(_st["pid"])):
+                    f.unlink(missing_ok=True)
             return self._json({"ok": True})
         self._send(404, "not found", "text/plain")
 
@@ -430,33 +620,31 @@ tr:last-child td{border:0}td.act{text-align:right;white-space:nowrap}td.act a{ma
 .modal .hd{display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid var(--line)}.modal .hd b{flex:1;font-size:16px}
 .modal .bd{padding:14px 18px;overflow:auto}.modal .ft{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:10px;justify-content:flex-end;align-items:center}
 .x{background:none;border:0;font-size:20px;color:var(--mut);padding:0 6px}
-.crumb{font:12px ui-monospace,monospace;color:var(--mut);word-break:break-all;margin:0 0 8px}
-.dirs{height:300px;overflow:auto;border:1px solid var(--line);border-radius:6px}
-.dir{display:flex;gap:8px;align-items:center;padding:5px 10px;border-bottom:1px solid #1d2530}.dir:last-child{border:0}
-.dir:hover{background:#1c2430}.dir a{flex:1;cursor:pointer}.dir a:hover{color:var(--acc)}
-.tag{font-size:11px;color:var(--ok);border:1px solid #2b5a47;border-radius:9px;padding:0 6px}
-.sel{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}.sel span{background:#16365e;color:#9cc7ff;border-radius:5px;padding:2px 4px 2px 9px;font-size:12px}
+button.big{width:100%;padding:12px;font-size:15px}
+.sel{min-height:30px;display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}.sel span{background:#16365e;color:#9cc7ff;border-radius:5px;padding:2px 4px 2px 9px;font-size:12px}
 .sel span b{cursor:pointer;padding:0 5px;color:#9cc7ff}
 .opts{display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:12px}.opts label{white-space:nowrap}
 .sv{display:inline-flex;gap:5px}.sv span{min-width:34px;text-align:center;border-radius:5px;padding:1px 6px;font-size:12px;font-weight:600;border:1px solid transparent}
 .sv .z{color:#5d6a7c;background:#171d25;border-color:#222c39;font-weight:400}
 .sv .Critical{background:#5a1a1a;color:#ffb4ae}.sv .High{background:#573015;color:#ffc58a}.sv .Medium{background:#4f4614;color:#f1dc7a}
 .sv .Low{background:#16365e;color:#9cc7ff}.sv .Info{background:#2a313c;color:#b4bfcf}
+.small{font-size:11px;word-break:break-all}.mini{height:7px;background:#0b0f14;border-radius:4px;overflow:hidden;width:170px;margin-bottom:3px}.mini i{display:block;height:100%;background:var(--acc);transition:width .6s}
+.mini.live i{background-image:linear-gradient(45deg,rgba(255,255,255,.18) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.18) 50%,rgba(255,255,255,.18) 75%,transparent 75%);background-size:14px 14px;animation:mv 1s linear infinite}
+a.btn.ico{padding:4px 8px;vertical-align:middle}a.btn.ico img{height:20px;width:auto;display:block}
+td.act button,td.act a{margin-left:6px;vertical-align:middle}
 .sect{font-size:12px;color:var(--mut);margin:14px 0 6px}
 </style></head><body>
-<header><h1>seccheck</h1><span class="sub">проверки безопасности</span><button class="pri" id="newBtn">+ Проверить проекты</button></header>
-<div class="tabs"><button class="tab on" data-tab="q">Очередь и активные<span class="n" id="qn" hidden></span></button><button class="tab" data-tab="r">Готовые отчёты</button></div>
+<header><h1>seccheck</h1><span class="sub">проверки безопасности</span><button class="pri" id="newBtn">+ Проверить проект</button></header>
+<div class="tabs"><button class="tab on" data-tab="p">Проекты</button><button class="tab" data-tab="q">Очередь<span class="n" id="qn" hidden></span></button></div>
 <main>
-  <div id="tq"></div>
-  <div id="tr" hidden></div>
+  <div id="tp"><input type="text" id="flt" placeholder="Поиск проекта…" style="margin-bottom:12px" hidden><div id="plist"><div class="empty">Загрузка проектов…</div></div></div>
+  <div id="tq" hidden></div>
 </main>
 
 <div class="ov" id="ov"><div class="modal">
-  <div class="hd"><b>Проверить проекты</b><button class="x" id="close">×</button></div>
+  <div class="hd"><b>Проверить проект</b><button class="x" id="close">×</button></div>
   <div class="bd">
-    <div class="crumb" id="crumb"></div>
-    <div class="row" style="margin:0 0 8px"><button id="up">↑ наверх</button><button id="selAll">выбрать все</button><button id="selProj">только проекты</button></div>
-    <div class="dirs" id="dirs"></div>
+    <button id="osPick" class="pri big" title="Окно выбора папки вашей системы">📁 Выбрать проект</button>
     <div class="sel" id="sel"></div>
     <div class="sect">Или укажите путь вручную</div>
     <div class="row" style="margin:0"><input type="text" id="manual" placeholder="/home/nikita/Services/..." style="flex:1;width:auto"><button id="addManual">Добавить</button></div>
@@ -476,23 +664,23 @@ $("stepsBox").innerHTML=ALL.map(([k,l])=>`<label><input type="checkbox" data-s="
 async function api(p,body){const r=await fetch(p,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{});return r.json()}
 /* ---- tabs ---- */
 document.querySelectorAll(".tab").forEach(b=>b.onclick=()=>tab(b.dataset.tab));
-function tab(t){document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on",b.dataset.tab===t));$("tq").hidden=t!=="q";$("tr").hidden=t!=="r";if(t==="r")hist();localStorage.tab=t}
+function tab(t){document.querySelectorAll(".tab").forEach(b=>b.classList.toggle("on",b.dataset.tab===t));$("tp").hidden=t!=="p";$("tq").hidden=t!=="q";if(t==="p")hist();localStorage.tab=t}
 /* ---- modal ---- */
-let cur="",parent=null,dirs=[],sel=new Set();
-async function ls(p){const d=await api("/api/ls?path="+encodeURIComponent(p||""));if(d.error){$("msg").textContent=d.error;if(p)ls("");return}
-  $("msg").textContent="";cur=d.path;parent=d.parent;dirs=d.dirs;localStorage.last=cur;$("crumb").textContent=cur;$("up").disabled=!parent;renderDirs()}
-function renderDirs(){$("dirs").innerHTML=dirs.length?dirs.map((d,i)=>`<div class="dir"><input type="checkbox" data-i="${i}" ${sel.has(d.path)?"checked":""}><a data-go="${i}">📁 ${esc(d.name)}</a>${d.project?'<span class="tag">проект</span>':""}</div>`).join(""):'<div class="dir mut">нет подпапок</div>';renderSel()}
-function renderSel(){$("sel").innerHTML=[...sel].map(p=>`<span>${esc(p.split("/").pop())}<b data-del="${esc(p)}">×</b></span>`).join("");
+let sel=new Set();
+function renderSel(){$("sel").innerHTML=!sel.size?'<span class="mut" style="background:none">Папки не выбраны</span>':[...sel].map(p=>`<span>${esc(p.split("/").pop())}<b data-del="${esc(p)}">×</b></span>`).join("");
   $("selInfo").textContent=sel.size?`Выбрано: ${sel.size}`:"Ничего не выбрано";$("run").disabled=!sel.size;$("run").textContent=sel.size?`Запустить проверку (${sel.size})`:"Запустить проверку"}
-$("dirs").onclick=e=>{const g=e.target.dataset.go;if(g!==undefined)ls(dirs[g].path)};
-$("dirs").onchange=e=>{const i=e.target.dataset.i;if(i===undefined)return;const p=dirs[i].path;e.target.checked?sel.add(p):sel.delete(p);renderSel()};
-$("sel").onclick=e=>{if(e.target.dataset.del){sel.delete(e.target.dataset.del);renderDirs()}};
-$("up").onclick=()=>parent&&ls(parent);
-$("selAll").onclick=()=>{dirs.forEach(d=>sel.add(d.path));renderDirs()};
-$("selProj").onclick=()=>{dirs.filter(d=>d.project).forEach(d=>sel.add(d.path));renderDirs()};
+$("sel").onclick=e=>{if(e.target.dataset.del){sel.delete(e.target.dataset.del);renderSel()}};
 $("addManual").onclick=()=>{const v=$("manual").value.trim();if(v){sel.add(v.replace(/\/+$/,""));$("manual").value="";renderSel()}};
+$("osPick").onclick=async()=>{const b=$("osPick");b.disabled=true;b.textContent="Окно выбора открыто…";$("msg").textContent="";
+  try{const r=await api("/api/pick",{path:localStorage.last||""});
+    if(r.error)$("msg").textContent=r.error;
+    else{(r.paths||[]).forEach(p=>sel.add(p.replace(/\/+$/,"")));
+      if(r.skipped&&r.skipped.length)$("msg").textContent="Вне "+r.root+": "+r.skipped.join(", ");
+      if(r.paths&&r.paths.length)localStorage.last=r.paths[0].replace(/\/[^\/]*$/,"")||"/";renderSel()}}
+  catch(e){$("msg").textContent="Не удалось открыть окно выбора"}
+  b.disabled=false;b.textContent="📁 Выбрать проект"};
 $("manual").onkeydown=e=>{if(e.key==="Enter")$("addManual").click()};
-function openM(){$("ov").classList.add("on");$("msg").textContent="";renderSel();ls(localStorage.last||"")}
+function openM(){$("ov").classList.add("on");$("msg").textContent="";renderSel()}
 function closeM(){$("ov").classList.remove("on")}
 $("newBtn").onclick=openM;$("close").onclick=closeM;$("cancelM").onclick=closeM;
 $("ov").onmousedown=e=>{if(e.target===$("ov"))closeM()};document.onkeydown=e=>{if(e.key==="Escape")closeM()};
@@ -512,12 +700,12 @@ function jobHtml(j){const live=j.status==="running"||j.status==="report",pos=j.s
   const rc=j.status==="done"?(j.rc===1?" · есть находки":" · чисто"):"";
   const times=`<span>добавлено ${dt(j.added)}</span>${j.started?`<span>старт ${dt(j.started)}</span>`:""}${j.finished?`<span>завершено ${dt(j.finished)}</span>`:""}${j.started?`<span>${fmt((j.finished||Date.now()/1000)-j.started)}</span>`:""}`;
   const pdf=j.pdf?`<a class="btn pdf" target="_blank" href="/file?path=${encodeURIComponent(j.pdf)}">PDF отчёт</a>`:"";
-  const act=(live||j.status==="queued")?`<button data-cancel="${j.id}">отменить</button>`:(j.status==="cancelling"?"":`<button data-rm="${j.id}">убрать</button>`);
+  const act=j.external&&live?"":(live||j.status==="queued")?`<button data-cancel="${j.id}">отменить</button>`:(j.status==="cancelling"?"":`<button data-rm="${j.id}">убрать</button>`);
   return `<div class="job ${j.status}"><div class="top"><span class="name">${esc(j.name)}</span><span class="badge s-${j.status}">${ST[j.status]||j.status}${rc}</span><span style="flex:1"></span><span class="mut">${j.label?esc(j.label)+" · ":""}${j.progress}%</span></div>
-  <div class="path">${esc(j.path)}${j.quick?" · quick":""}</div><div class="times">${times}</div>
+  <div class="path">${esc(j.path)}${j.quick?" · quick":""}${j.external?" · запущено в терминале":""}</div><div class="times">${times}</div>
   <div class="bar ${live?"live":""}"><i style="width:${j.progress}%"></i></div><div class="chips">${chips}</div>
   ${j.note?`<div class="err">${esc(j.note)}</div>`:""}
-  <div class="row">${pdf}<button data-log="${j.id}">${openL.has(j.id)?"скрыть лог":"лог"}</button>${j.summary?`<button data-sum="${j.id}">${openL.has("s"+j.id)?"скрыть итоги":"итоги"}</button>`:""}${act}</div>
+  <div class="row">${pdf}${j.external?"":`<button data-log="${j.id}">${openL.has(j.id)?"скрыть лог":"лог"}</button>`}${j.summary?`<button data-sum="${j.id}">${openL.has("s"+j.id)?"скрыть итоги":"итоги"}</button>`:""}${act}</div>
   ${openL.has(j.id)?`<pre id="log${j.id}">${esc(logs[j.id]||"…")}</pre>`:""}${openL.has("s"+j.id)?`<pre>${esc(j.summary)}</pre>`:""}</div>`}
 function renderJobs(js){
   const act=js.filter(j=>["queued","running","report","cancelling"].includes(j.status)).sort((a,b)=>(a.status==="queued")-(b.status==="queued")||a.added-b.added);
@@ -525,7 +713,7 @@ function renderJobs(js){
   $("qn").hidden=!act.length;$("qn").textContent=act.length;
   $("tq").innerHTML=(act.length?`<h2>Активные и в очереди</h2>`+act.map(jobHtml).join(""):"")+
     (fin.length?`<div class="row" style="margin:22px 0 10px"><h2 style="margin:0;flex:1">Завершённые</h2><button id="clear">очистить</button></div>`+fin.map(jobHtml).join(""):"")+
-    (!js.length?'<div class="empty">Очередь пуста.<br>Нажмите «Проверить проекты», чтобы выбрать папки и запустить проверку.</div>':"")}
+    (!js.length?'<div class="empty">Очередь пуста.<br>Нажмите «Проверить проект», чтобы выбрать папки и запустить проверку.</div>':"")}
 $("tq").onclick=async e=>{const t=e.target.dataset;
   if(e.target.id==="clear"){await api("/api/clear",{});poll.k=null;return poll()}
   if(t.cancel)await api("/api/cancel",{id:t.cancel});if(t.rm)await api("/api/remove",{id:t.rm});
@@ -535,16 +723,35 @@ $("tq").onclick=async e=>{const t=e.target.dataset;
 async function poll(){try{const s=await api("/api/state");
   for(const j of s.jobs)if(openL.has(j.id)){const l=await api("/api/log?id="+j.id);const el=$("log"+j.id);const stick=!el||el.scrollTop+el.clientHeight>=el.scrollHeight-20;logs[j.id]=l.log;if(el){el.textContent=l.log;if(stick)el.scrollTop=el.scrollHeight}}
   const key=JSON.stringify(s.jobs)+[...openL];if(key!==poll.k){poll.k=key;renderJobs(s.jobs);for(const id of openL){const el=$("log"+id);if(el)el.scrollTop=el.scrollHeight}}
-  if(poll.fin!==s.jobs.filter(j=>j.status==="done").length){poll.fin=s.jobs.filter(j=>j.status==="done").length;if(!$("tr").hidden)hist()}
+  poll.n=(poll.n||0)+1;if(!$("tp").hidden&&(s.jobs.some(j=>["queued","running","report","cancelling"].includes(j.status))||poll.n%10===0))hist()
   }catch(e){}}
-/* ---- reports: one row per project, latest report only ---- */
-const SEVN={Critical:"Critical",High:"High",Medium:"Medium",Low:"Low",Info:"Info"};
+/* ---- projects: scanned projects from DefectDojo ---- */
 function sevHtml(v){if(!v)return'<span class="mut">нет данных</span>';
-  return`<span class="sv">${Object.keys(SEVN).map(k=>`<span class="${v[k]?k:"z"}" title="${k}">${v[k]}</span>`).join("")}</span>`}
-async function hist(){const h=await api("/api/history");
-  $("tr").innerHTML=h.length?`<input type="text" id="flt" placeholder="Поиск проекта…" style="margin-bottom:12px"><table><tr><th>Проект</th><th>Последняя проверка</th><th title="Активные находки в DefectDojo">Критично / Высокая / Средняя / Низкая / Инфо</th><th></th></tr>${h.map(f=>`<tr data-n="${esc(f.project.toLowerCase())}"><td><b>${esc(f.project)}</b></td><td>${dt(f.mtime)}</td><td>${sevHtml(f.sev)}</td><td class="act">${f.pdf?`<a class="btn pdf" target="_blank" href="/file?path=${encodeURIComponent(f.pdf)}">PDF</a>`:""}</td></tr>`).join("")}</table>`:'<div class="empty">Отчётов пока нет.</div>';
-  const f=$("flt");if(f)f.oninput=()=>document.querySelectorAll("#tr tr[data-n]").forEach(r=>r.hidden=!r.dataset.n.includes(f.value.toLowerCase()))}
-tab(localStorage.tab||"q");poll();setInterval(poll,1500);
+  return`<span class="sv">${["Critical","High","Medium","Low","Info"].map(k=>`<span class="${v[k]?k:"z"}" title="${k}">${v[k]}</span>`).join("")}</span>`}
+function applyFlt(){const q=$("flt").value.toLowerCase();document.querySelectorAll("#plist tr[data-n]").forEach(r=>r.hidden=!r.dataset.n.includes(q))}
+$("flt").oninput=applyFlt;
+async function hist(){const d=await api("/api/projects"),h=d.items||[];
+  const key=JSON.stringify(d);if(key===hist.k)return;hist.k=key;
+  $("flt").hidden=!h.length;
+  if(d.loading){hist.k=null;clearTimeout(hist.t);hist.t=setTimeout(()=>{if(!$("tp").hidden)hist()},1000);return}
+  if(d.error){$("plist").innerHTML=`<div class="empty">${esc(d.error)}</div>`;return}
+  const row=f=>{const j=f.job;
+    const state=j?`<div class="mini live"><i style="width:${Math.max(j.progress,3)}%"></i></div><div class="mut small">${j.status==="queued"?"в очереди":(j.label?esc(j.label)+" · ":"")+j.progress+"%"}${j.external?" · терминал":""}</div>${f.last?`<div class="mut small">прошлая: ${dt(f.last)}</div>`:""}`:(f.last?dt(f.last):"—");
+    const dd=!f.id?"":`<a class="btn ico" target="_blank" href="${esc(d.dd)}/product/${f.id}" title="Открыть в DefectDojo"><img src="/dd-logo.svg" alt="DefectDojo"></a>`;
+    let pdf;
+    if(!f.id)pdf="";
+    else if(f.building)pdf='<button disabled>PDF готовится…</button>';
+    else if(f.pdf&&!f.stale)pdf=`<a class="btn pdf" target="_blank" href="/file?path=${encodeURIComponent(f.pdf)}">PDF отчёт</a>`;
+    else pdf=`<button class="pdfb" data-mk="${esc(f.project)}" title="${f.pdf?"После последнего PDF были новые проверки: собрать заново":"PDF ещё не создан"}">${f.pdf?"Обновить PDF":"PDF отчёт"}</button>`;
+    const re=`<button data-rs="${esc(f.project)}" ${!f.path||j?"disabled":""} title="${!f.path?"Папка проекта неизвестна":"Поставить в очередь ту же проверку"}">Повторить сканирование</button>`;
+    return `<tr data-n="${esc(f.project.toLowerCase())}"><td><b>${esc(f.project)}</b>${f.path?`<div class="mut small">${esc(f.path)}</div>`:""}${f.failed?'<div class="err" style="margin:0">PDF не создался, см. seccheck report</div>':""}</td><td>${state}</td><td>${sevHtml(f.sev)}</td><td class="act">${dd}${pdf}${re}</td></tr>`};
+  $("plist").innerHTML=h.length?`<table><tr><th>Проект</th><th>Последняя проверка</th><th title="Активные находки в DefectDojo">Крит. / Выс. / Сред. / Низк. / Инфо</th><th></th></tr>${h.map(row).join("")}</table>`:'<div class="empty">Просканированных проектов пока нет.<br>Нажмите «Проверить проект».</div>';
+  applyFlt();
+  if(h.some(x=>x.building)){clearTimeout(hist.t);hist.t=setTimeout(()=>{if(!$("tp").hidden)hist()},4000)}}
+$("plist").onclick=async e=>{const t=e.target.closest("button");if(!t)return;
+  if(t.dataset.mk){t.disabled=true;await api("/api/report",{project:t.dataset.mk});hist.k=null;hist()}
+  if(t.dataset.rs){t.disabled=true;const r=await api("/api/rescan",{project:t.dataset.rs});if(r.error)alert(r.error);hist.k=null;poll();hist()}};
+tab(localStorage.tab==="q"?"q":"p");poll();setInterval(poll,1500);
 </script></body></html>"""
 
 
@@ -552,6 +759,7 @@ def main():
     UI_DIR.mkdir(parents=True, exist_ok=True)
     load()
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=dd_projects, daemon=True).start()   # warm up the project list
     wake.set()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))   # "seccheck down"
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)

@@ -516,6 +516,14 @@ def dojo(d, md, url, token, pid):
         if r.get("website"):
             body["website"] = r["website"]
         req("POST", "technologies/", body)
+    # every direct dependency (composer, npm, …): the description is limited to ~4000 characters, Technologies are not
+    for pk in d.get("packages", []):
+        v = pk["version"] or "unknown"
+        if pk.get("outdated") and pk.get("latest"):
+            v += " → %s available" % pk["latest"]
+        v += " (%s%s)" % (pk["manager"], ", dev" if pk["dev"] else "")
+        req("POST", "technologies/", {"product": int(pid), "name": pk["package"][:200], "version": v[:200],
+                                      "user": user, "confidence": 100})
     # our Custom Fields start with "Stack" so they can be replaced without touching yours
     for m in req("GET", "metadata/?product=%s&limit=1000" % pid)["results"]:
         if m["name"].startswith("Stack") or m["name"] == "PHP support until":
@@ -523,7 +531,7 @@ def dojo(d, md, url, token, pid):
     for k, v in d["fields"].items():
         name = k if k.startswith("Stack") else "Stack: " + k
         req("POST", "metadata/", {"product": int(pid), "name": name[:120], "value": str(v)[:300]})
-    return len(d["components"])
+    return len(d["components"]) + len(d.get("packages", []))
 
 
 if __name__ == "__main__":
@@ -534,7 +542,7 @@ if __name__ == "__main__":
         if not d:
             sys.exit("no stack.json in " + out)
         n = dojo(d, read(os.path.join(out, "stack.md")), a[2], read(a[3]).strip(), a[4])
-        print("description, %d technologies, custom fields updated" % n)
+        print("description, %d technologies (components and dependencies), custom fields updated" % n)
         sys.exit(0)
     if len(a) < 3:
         sys.exit(__doc__)

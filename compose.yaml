@@ -70,7 +70,7 @@ services:
     restart: "no"
 
   # ---------------- DefectDojo: one place for the findings of all scanners ----------------
-  # Web UI: http://127.0.0.1:8081 (local only). seccheck uploads reports through its API.
+  # Web UI: http://127.0.0.1:8081 (local only; remote access: see DD_EXTRA_HOSTS). seccheck uploads reports through its API.
   dd-initializer:
     image: &dd_django "${DD_IMAGE_REGISTRY:-docker.io}/defectdojo/defectdojo-django:${DD_VERSION:?}"
     depends_on:
@@ -103,9 +103,17 @@ services:
     environment:
       <<: *dd_env
       DD_DEBUG: "False"
-      DD_ALLOWED_HOSTS: "localhost,127.0.0.1,dd-nginx,dd-uwsgi"
+      # DD_EXTRA_HOSTS in .env: extra names to serve on, e.g. a tailnet name used by `tailscale serve`
+      DD_ALLOWED_HOSTS: "localhost,127.0.0.1,dd-nginx,dd-uwsgi${DD_EXTRA_HOSTS:+,${DD_EXTRA_HOSTS}}"
+      DD_CSRF_TRUSTED_ORIGINS: "${DD_CSRF_TRUSTED_ORIGINS:-}"
+      DD_TIME_ZONE: "${DD_TIME_ZONE:-UTC}"   # dates in the UI and in reports
     volumes:
       - dd_media:/app/media
+      # custom asset report: cover, preface, stack, history (dd-report/). Single files are mounted, so an editor that
+      # replaces the file (sed -i, some IDEs) leaves the container on the old copy: then `docker compose up -d --force-recreate dd-uwsgi`
+      - ./dd-report/product_pdf_report.html:/app/dojo/templates/dojo/product_pdf_report.html:ro
+      - ./dd-report/seccheck_report.py:/app/dojo/templatetags/seccheck_report.py:ro
+      - ./dd-report/assets:/app/dojo/seccheck_report_assets:ro
     restart: "no"
 
   dd-celerybeat:
